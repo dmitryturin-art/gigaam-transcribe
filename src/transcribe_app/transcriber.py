@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
+from importlib import metadata
 from pathlib import Path
 from typing import Iterable, List
 
@@ -10,6 +12,9 @@ import torchaudio
 import transformers
 from transformers import AutoFeatureExtractor, AutoModel, AutoProcessor, AutoTokenizer
 from transformers.dynamic_module_utils import get_class_from_dynamic_module
+from transformers.utils import cached_file
+
+logger = logging.getLogger(__name__)
 
 from .chunker import ChunkInfo
 
@@ -66,7 +71,9 @@ class GigaAMTranscriber:
                 self.model_id,
                 trust_remote_code=True,
             )
-        except Exception:
+            logger.info("Loaded GigaAMProcessor via dynamic module")
+        except Exception as exc:
+            logger.warning("Failed to load GigaAMProcessor via dynamic module: %s", exc)
             processor = None
 
         if processor is None:
@@ -75,7 +82,9 @@ class GigaAMTranscriber:
                     self.model_id,
                     trust_remote_code=True,
                 )
-            except Exception:
+                logger.info("Loaded AutoProcessor")
+            except Exception as exc:
+                logger.warning("Failed to load AutoProcessor: %s", exc)
                 processor = None
 
         if processor is not None:
@@ -86,7 +95,9 @@ class GigaAMTranscriber:
                         self.model_id,
                         trust_remote_code=True,
                     )
-                except Exception:
+                    logger.info("Loaded AutoTokenizer for processor")
+                except Exception as exc:
+                    logger.warning("Failed to load AutoTokenizer for processor: %s", exc)
                     tokenizer = None
             if tokenizer is not None:
                 self._tokenizer = tokenizer
@@ -102,14 +113,38 @@ class GigaAMTranscriber:
                 trust_remote_code=True,
             )
             self._tokenizer = tokenizer
+            logger.info("Loaded AutoFeatureExtractor + AutoTokenizer fallback")
             return _FallbackProcessor(feature_extractor, tokenizer)
-        except Exception:
+        except Exception as exc:
+            logger.warning("Failed to load fallback feature_extractor/tokenizer: %s", exc)
             return None
 
     def _load_model(self) -> None:
         if self._model is not None:
             return
         self._torch_device = self._resolve_device()
+        logger.info(
+            "Loading model_id=%s device=%s transformers=%s torch=%s torchaudio=%s",
+            self.model_id,
+            self._torch_device,
+            transformers.__version__,
+            torch.__version__,
+            torchaudio.__version__,
+        )
+        for pkg in ("sentencepiece", "tokenizers"):
+            try:
+                version = metadata.version(pkg)
+            except metadata.PackageNotFoundError:
+                version = "not-installed"
+            logger.info("Dependency %s=%s", pkg, version)
+
+        for filename in ("processing_gigaam.py", "preprocessor_config.json"):
+            try:
+                cached_path = cached_file(self.model_id, filename)
+                logger.info("Model file %s cached at %s", filename, cached_path)
+            except Exception as exc:
+                logger.warning("Model file %s not found in cache: %s", filename, exc)
+
         self._model = AutoModel.from_pretrained(
             self.model_id,
             trust_remote_code=True,
@@ -120,7 +155,8 @@ class GigaAMTranscriber:
         if self._processor is None and not hasattr(self._model, "transcribe"):
             raise RuntimeError(
                 "Не удалось загрузить процессор/токенайзер для модели. "
-                "Обновите transformers и установите зависимости модели (trust_remote_code).",
+                "Модель не поддерживает transcribe(). "
+                "Выберите модель с processor/tokenizer или обновите зависимости.",
             )
 
     def _load_audio(self, path: Path) -> tuple[torch.Tensor, int]:
@@ -136,6 +172,34 @@ class GigaAMTranscriber:
             )
             sample_rate = 16000
         return audio_tensor, sample_rate
+
+    def _split_wav(self, path: Path, chunk_seconds: float) -> Iterable[tuple[Path, float, float]]:
+        info = sf.info(str(path))
+        samplerate = info.samplerate
+        total_frames = info.frames
+        chunk_frames = int(chunk_seconds * samplerate)
+        if chunk_frames <= 0:
+            raise ValueError("Invalid chunk duration for splitting")
+
+        with sf.SoundFile(str(path), mode="r") as src:
+            idx = 0
+            for start_frame in range(0, total_frames, chunk_frames):
+                end_frame = min(total_frames, start_frame + chunk_frames)
+                frames = end_frame - start_frame
+                src.seek(start_frame)
+                data = src.read(frames)
+                sub_path = path.parent / f"{path.stem}_sub_{idx:04d}.wav"
+                sf.write(
+                    str(sub_path),
+                    data,
+                    samplerate,
+                    format="WAV",
+                    subtype="PCM_16",
+                )
+                start_sec = start_frame / samplerate
+                end_sec = end_frame / samplerate
+                yield sub_path, start_sec, end_sec
+                idx += 1
 
     def _generate_text(self, audio: torch.Tensor, sample_rate: int) -> str:
         assert self._model is not None
@@ -173,31 +237,75 @@ class GigaAMTranscriber:
 
     def _infer(self, path: Path, audio: torch.Tensor, sample_rate: int) -> object:
         assert self._model is not None
-        if hasattr(self._model, "transcribe"):
-            for attempt in (
-                lambda: self._model.transcribe(str(path)),
-                lambda: self._model.transcribe(audio.cpu().numpy(), sampling_rate=sample_rate),
-                lambda: self._model.transcribe(audio, sampling_rate=sample_rate),
-            ):
+
+        audio_numpy = audio.cpu().numpy()
+
+        def _try_attempts(attempts: Iterable[tuple[str, callable]], method_name: str) -> tuple[bool, object, str | None]:
+            last_error: str | None = None
+            for label, attempt in attempts:
                 try:
-                    return attempt()
-                except Exception:
-                    continue
+                    return True, attempt(), None
+                except TypeError as exc:
+                    logger.warning("Model %s attempt failed (%s): %s", method_name, label, exc)
+                    last_error = str(exc)
+                except Exception as exc:
+                    logger.warning("Model %s attempt failed (%s): %s", method_name, label, exc)
+                    last_error = str(exc)
+            return False, None, last_error
 
-        if self._processor is None or self._tokenizer is None:
-            raise RuntimeError(
-                "Model transcribe failed and no processor/tokenizer is "
-                "available for fallback generation. "
-                "Обновите transformers и установите зависимости модели.",
+        last_error: str | None = None
+
+        if hasattr(self._model, "transcribe_longform"):
+            success, output, last_error = _try_attempts(
+                (
+                    ("path", lambda: self._model.transcribe_longform(str(path))),
+                    ("numpy", lambda: self._model.transcribe_longform(audio_numpy)),
+                    ("torch", lambda: self._model.transcribe_longform(audio)),
+                    ("numpy+sampling_rate", lambda: self._model.transcribe_longform(audio_numpy, sampling_rate=sample_rate)),
+                    ("torch+sampling_rate", lambda: self._model.transcribe_longform(audio, sampling_rate=sample_rate)),
+                ),
+                "transcribe_longform",
             )
+            if success:
+                return output
 
-        try:
-            return {"text": self._generate_text(audio, sample_rate)}
-        except Exception as gen_exc:
-            raise RuntimeError(
-                "Model transcribe failed and fallback generation failed. "
-                "Обновите transformers и установите зависимости модели.",
-            ) from gen_exc
+            logger.info("transcribe_longform failed; falling back to manual short-chunk transcription")
+
+        if hasattr(self._model, "transcribe"):
+            success, output, last_error = _try_attempts(
+                (
+                    ("path", lambda: self._model.transcribe(str(path))),
+                    ("numpy", lambda: self._model.transcribe(audio_numpy)),
+                    ("torch", lambda: self._model.transcribe(audio)),
+                ),
+                "transcribe",
+            )
+            if success:
+                return output
+
+            try:
+                manual_segments: List[dict] = []
+                for sub_path, start_sec, end_sec in self._split_wav(path, chunk_seconds=20.0):
+                    try:
+                        text = self._model.transcribe(str(sub_path))
+                    except Exception as exc:
+                        logger.warning("Model transcribe attempt failed (subchunk path): %s", exc)
+                        raise
+                    manual_segments.append({"start": start_sec, "end": end_sec, "text": text})
+                    try:
+                        sub_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                if manual_segments:
+                    return manual_segments
+            except Exception as exc:
+                last_error = str(exc)
+
+        raise RuntimeError(
+            "Не удалось вызвать transcribe_longform() или transcribe() для модели. "
+            "Для длинных аудио используйте transcribe_longform() или уменьшите длительность чанков."
+            + (f" Последняя ошибка: {last_error}" if last_error else "")
+        )
 
     def _append_segment(
         self,

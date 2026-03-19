@@ -31,6 +31,12 @@ python -m transcribe_app.cli \
 uvicorn transcribe_app.webapp:app --host 0.0.0.0 --port 8000
 ```
 
+Переменные окружения берутся из `.env`. Создайте `.env` на основе `.env.example` и укажите токен доступа к модели `ai-sage/GigaAM-v3`, затем запустите с env-файлом (нужен `python-dotenv`: `pip install python-dotenv`):
+
+```bash
+python3 -m uvicorn transcribe_app.webapp:app --host 0.0.0.0 --port 8000 --env-file .env
+```
+
 Откройте в браузере: http://localhost:8000
 
 Файлы сохраняются в `outputs/`:
