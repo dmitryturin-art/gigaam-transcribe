@@ -4,7 +4,7 @@ import logging
 from dataclasses import dataclass
 from importlib import metadata
 from pathlib import Path
-from typing import Iterable, List
+from typing import Callable, Iterable, List
 
 import soundfile as sf
 import torch
@@ -369,13 +369,24 @@ class GigaAMTranscriber:
 
         return segments
 
-    def transcribe_chunks(self, chunks: Iterable[ChunkInfo]) -> List[Segment]:
+    def transcribe_chunks(
+        self,
+        chunks: Iterable[ChunkInfo],
+        progress_cb: Callable[[int, int], None] | None = None,
+    ) -> List[Segment]:
         self._load_model()
         segments: List[Segment] = []
 
-        for chunk in chunks:
+        chunk_list = list(chunks)
+        total = len(chunk_list)
+        processed = 0
+
+        for chunk in chunk_list:
             audio, sample_rate = self._load_audio(chunk.path)
             output = self._infer(chunk.path, audio, sample_rate)
             segments.extend(self._normalize_output(output, chunk))
+            processed += 1
+            if progress_cb is not None:
+                progress_cb(processed, total)
 
         return segments

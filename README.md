@@ -28,13 +28,13 @@ python -m transcribe_app.cli \
 Запуск (Web):
 
 ```bash
-uvicorn transcribe_app.webapp:app --host 0.0.0.0 --port 8000
+python3 -m uvicorn src.transcribe_app.webapp:app --host 0.0.0.0 --port 8000
 ```
 
 Переменные окружения берутся из `.env`. Создайте `.env` на основе `.env.example` и укажите токен доступа к модели `ai-sage/GigaAM-v3`, затем запустите с env-файлом (нужен `python-dotenv`: `pip install python-dotenv`):
 
 ```bash
-python3 -m uvicorn transcribe_app.webapp:app --host 0.0.0.0 --port 8000 --env-file .env
+python3 -m uvicorn src.transcribe_app.webapp:app --host 0.0.0.0 --port 8000 --env-file .env
 ```
 
 Откройте в браузере: http://localhost:8000
@@ -62,7 +62,7 @@ python3 -m uvicorn transcribe_app.webapp:app --host 0.0.0.0 --port 8000 --env-fi
 - `--output` — путь к итоговому `result.txt`.
 - `--chunk-min` — длительность чанка в минутах (по умолчанию 15).
 - `--model-id` — Hugging Face model id (по умолчанию `ai-sage/GigaAM-v3`).
-- `--device` — `mps`, `cpu` или `auto`.
+- `--device` — `mps`, `cpu` или `auto` (значение `auto` выберет MPS при наличии, иначе CPU). В Web‑форме по умолчанию стоит `auto`.
 - `--keep-wav` — сохранять конвертированный WAV.
 - `--work-dir` — рабочая директория для промежуточных файлов.
 

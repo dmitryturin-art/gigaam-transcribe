@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import re
 import uuid
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict
 
@@ -31,6 +33,17 @@ app.mount("/outputs", StaticFiles(directory=OUTPUTS_DIR), name="outputs")
 jobs: Dict[str, Dict[str, Any]] = {}
 
 
+def _update_progress(job_id: str, processed: int, total: int) -> None:
+    job = jobs.get(job_id)
+    if not job:
+        return
+    total_safe = max(total, 1)
+    progress = int(round(processed / total_safe * 100))
+    job["progress"] = min(100, max(0, progress))
+    job["processed"] = processed
+    job["total"] = total
+
+
 def _run_transcription(
     job_id: str,
     input_path: Path,
@@ -59,7 +72,10 @@ def _run_transcription(
         chunks = list(chunk_wav(wav_path, chunks_dir, config.chunk_minutes))
 
         transcriber = GigaAMTranscriber(model_id=config.model_id, device=config.device)
-        segments = transcriber.transcribe_chunks(chunks)
+        segments = transcriber.transcribe_chunks(
+            chunks,
+            progress_cb=lambda processed, total: _update_progress(job_id, processed, total),
+        )
 
         assemble_segments(segments, output_path)
 
@@ -69,7 +85,13 @@ def _run_transcription(
             except OSError:
                 pass
 
+        try:
+            input_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
         job["status"] = "done"
+        job["progress"] = 100
         job["result_url"] = f"/outputs/results/{output_path.name}"
     except Exception as exc:  # pragma: no cover - runtime handling
         job["status"] = "error"
@@ -84,45 +106,188 @@ def index() -> HTMLResponse:
       <head>
         <meta charset="utf-8" />
         <meta name="viewport" content="width=device-width, initial-scale=1" />
-        <title>GigaAM Transcribe Web</title>
+        <title>GigaAM Transcribe</title>
         <style>
-          body { font-family: Arial, sans-serif; margin: 32px; max-width: 720px; }
-          .row { margin-bottom: 12px; }
-          .status { margin-top: 16px; padding: 12px; background: #f5f5f5; }
+          :root {
+            color-scheme: light;
+            --bg: #f6f7fb;
+            --card: #ffffff;
+            --text: #1f2937;
+            --muted: #6b7280;
+            --accent: #2563eb;
+            --accent-hover: #1d4ed8;
+            --border: #e5e7eb;
+            --success: #16a34a;
+            --error: #dc2626;
+            --shadow: 0 10px 30px rgba(15, 23, 42, 0.08);
+          }
+          * { box-sizing: border-box; }
+          body {
+            margin: 0;
+            font-family: "Inter", "Segoe UI", Arial, sans-serif;
+            background: var(--bg);
+            color: var(--text);
+            display: flex;
+            justify-content: center;
+            padding: 48px 16px;
+          }
+          .container {
+            width: min(860px, 100%);
+          }
+          header {
+            margin-bottom: 24px;
+          }
+          h1 {
+            margin: 0 0 6px;
+            font-size: 32px;
+            font-weight: 700;
+          }
+          .subtitle {
+            margin: 0;
+            color: var(--muted);
+            font-size: 15px;
+          }
+          .card {
+            background: var(--card);
+            border: 1px solid var(--border);
+            border-radius: 16px;
+            padding: 24px;
+            box-shadow: var(--shadow);
+          }
+          form {
+            display: grid;
+            gap: 16px;
+          }
+          label {
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+            font-size: 14px;
+            color: var(--muted);
+          }
+          input[type="file"],
+          input[type="number"],
+          input[type="text"] {
+            padding: 10px 12px;
+            border-radius: 10px;
+            border: 1px solid var(--border);
+            font-size: 14px;
+            color: var(--text);
+          }
+          input[type="file"] {
+            padding: 9px;
+          }
+          .row {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+            gap: 12px;
+          }
+          .actions {
+            display: flex;
+            align-items: center;
+            gap: 16px;
+            flex-wrap: wrap;
+          }
+          button {
+            background: var(--accent);
+            color: #fff;
+            border: none;
+            border-radius: 10px;
+            padding: 12px 18px;
+            font-size: 15px;
+            cursor: pointer;
+            transition: background 0.2s ease;
+          }
+          button:hover {
+            background: var(--accent-hover);
+          }
+          .hint {
+            font-size: 13px;
+            color: var(--muted);
+          }
+          .status {
+            margin-top: 18px;
+            padding: 14px 16px;
+            border-radius: 12px;
+            border: 1px solid var(--border);
+            background: #f9fafb;
+            font-size: 14px;
+          }
+          .status.success { border-color: rgba(22, 163, 74, 0.2); color: var(--success); }
+          .status.error { border-color: rgba(220, 38, 38, 0.2); color: var(--error); }
+          .status a { color: var(--accent); text-decoration: none; font-weight: 600; }
+          .status a:hover { text-decoration: underline; }
+          .progress {
+            margin-top: 12px;
+            height: 10px;
+            background: #e5e7eb;
+            border-radius: 999px;
+            overflow: hidden;
+          }
+          .progress > span {
+            display: block;
+            height: 100%;
+            background: linear-gradient(90deg, #2563eb, #60a5fa);
+            width: 0%;
+            transition: width 0.3s ease;
+          }
         </style>
       </head>
       <body>
-        <h1>GigaAM Transcribe</h1>
-        <form id="upload-form">
-          <div class="row">
-            <label>Аудио файл (M4A): <input type="file" name="file" accept=".m4a" required /></label>
+        <div class="container">
+          <header>
+            <h1>GigaAM Transcribe</h1>
+            <p class="subtitle">Загрузите аудио и получите текстовую расшифровку с удобным именем файла.</p>
+          </header>
+          <div class="card">
+            <form id="upload-form">
+              <label>
+                Аудио файл (M4A/MP3)
+                <input type="file" name="file" accept=".m4a,.mp3,audio/m4a,audio/mp3" required />
+              </label>
+              <div class="row">
+                <label>
+                  Chunk минут
+                  <input type="number" name="chunk_min" value="15" min="5" max="30" />
+                </label>
+                <label>
+                  Model ID
+                  <input type="text" name="model_id" value="ai-sage/GigaAM-v3" />
+                </label>
+                <label>
+                  Device
+                  <input type="text" name="device" value="auto" />
+                </label>
+              </div>
+              <div class="actions">
+                <button type="submit">Загрузить и транскрибировать</button>
+                <span class="hint">Результат будет сохранён в TXT с датой/временем.</span>
+              </div>
+            </form>
+            <div id="status" class="status" hidden></div>
+            <div id="progress" class="progress" hidden><span></span></div>
           </div>
-          <div class="row">
-            <label>Chunk минут: <input type="number" name="chunk_min" value="15" min="5" max="30" /></label>
-          </div>
-          <div class="row">
-            <label>Model ID: <input type="text" name="model_id" value="ai-sage/GigaAM-v3" /></label>
-          </div>
-          <div class="row">
-            <label>Device: <input type="text" name="device" value="auto" /></label>
-          </div>
-          <button type="submit">Загрузить и транскрибировать</button>
-        </form>
-        <div id="status" class="status" hidden></div>
+        </div>
         <script>
           const form = document.getElementById('upload-form');
           const statusBox = document.getElementById('status');
+          const progressBar = document.querySelector('#progress span');
+          const progressWrap = document.getElementById('progress');
 
           form.addEventListener('submit', async (e) => {
             e.preventDefault();
             statusBox.hidden = false;
+            statusBox.className = 'status';
             statusBox.textContent = 'Загрузка...';
+            progressWrap.hidden = false;
+            progressBar.style.width = '0%';
 
             const formData = new FormData(form);
             const res = await fetch('/upload', { method: 'POST', body: formData });
             const data = await res.json();
 
             if (!res.ok) {
+              statusBox.classList.add('error');
               statusBox.textContent = data.detail || 'Ошибка загрузки';
               return;
             }
@@ -135,15 +300,23 @@ def index() -> HTMLResponse:
               const statusData = await statusRes.json();
 
               if (statusData.status === 'done') {
+                statusBox.classList.add('success');
                 statusBox.innerHTML = `Готово: <a href="${statusData.result_url}" target="_blank">Скачать результат</a>`;
+                progressBar.style.width = '100%';
                 return;
               }
               if (statusData.status === 'error') {
+                statusBox.classList.add('error');
                 statusBox.textContent = `Ошибка: ${statusData.error}`;
+                progressBar.style.width = '0%';
                 return;
               }
 
-              statusBox.textContent = `Статус: ${statusData.status}`;
+              const progress = Number.isFinite(statusData.progress) ? statusData.progress : 0;
+              const processed = statusData.processed ?? 0;
+              const total = statusData.total ?? '...';
+              progressBar.style.width = `${progress}%`;
+              statusBox.textContent = `Статус: ${statusData.status}. Прогресс: ${progress}% (${processed}/${total})`;
               setTimeout(poll, 2000);
             };
 
@@ -165,14 +338,22 @@ async def upload(
     device: str = Form("auto"),
 ) -> JSONResponse:
     job_id = uuid.uuid4().hex
-    suffix = Path(file.filename or "input.m4a").suffix or ".m4a"
+    filename = file.filename or "input.m4a"
+    suffix = Path(filename).suffix or ".m4a"
+    safe_stem = re.sub(r"[^a-zA-Z0-9а-яА-Я_-]+", "_", Path(filename).stem).strip("_")
+    if not safe_stem:
+        safe_stem = "audio"
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     input_path = UPLOADS_DIR / f"{job_id}{suffix}"
-    output_path = RESULTS_DIR / f"{job_id}.txt"
+    output_path = RESULTS_DIR / f"{safe_stem}_{timestamp}_{job_id[:8]}.txt"
 
     jobs[job_id] = {
         "status": "queued",
         "result_url": None,
         "error": None,
+        "progress": 0,
+        "processed": 0,
+        "total": None,
     }
 
     with input_path.open("wb") as f:
