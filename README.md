@@ -1,0 +1,100 @@
+# GigaAM Transcribe (CLI)
+
+Локальный CLI для транскрибации длинных M4A-аудио с помощью модели **GigaAM‑v3** на macOS. Конвертация в WAV, чанкинг 10–20 минут, сборка текста с таймкодами. Диаризация не используется.
+
+## Быстрый старт
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -U pip
+pip install -r requirements.txt
+```
+
+Проверка MPS:
+
+```bash
+python -c "import torch; print(torch.backends.mps.is_available())"
+```
+
+Запуск (CLI):
+
+```bash
+python -m transcribe_app.cli \
+  --input /path/to/audio.m4a \
+  --output ./output/result.txt
+```
+
+Запуск (Web):
+
+```bash
+uvicorn transcribe_app.webapp:app --host 0.0.0.0 --port 8000
+```
+
+Откройте в браузере: http://localhost:8000
+
+Файлы сохраняются в `outputs/`:
+
+- `outputs/uploads/` — загруженные файлы
+- `outputs/results/` — итоговые `*.txt`
+- `outputs/_work/` — промежуточные данные
+
+## Что делает приложение
+
+1. Конвертирует M4A → WAV в формате, совместимом с GigaAM.
+2. Режет WAV на чанки по 10–20 минут (по умолчанию 15 минут).
+3. Транскрибирует каждый чанк через GigaAM‑v3.
+4. Собирает финальный текст с таймкодами.
+
+## CLI параметры
+
+Примечание: для модели **GigaAM‑v3** используется загрузка через `AutoModel` с `trust_remote_code=True`. Для обработки аудио сначала пытаемся загрузить `GigaAMProcessor` из `transformers_modules` (remote code), затем `AutoProcessor`. Если процессор доступен — используем его и связанный `tokenizer` (или подгружаем `AutoTokenizer`), иначе используем `AutoFeatureExtractor` + `AutoTokenizer` как fallback. При наличии `model.transcribe` он вызывается первым, а `generate` используется как запасной путь через `input_features`.
+
+Основные параметры:
+
+- `--input` — путь к M4A.
+- `--output` — путь к итоговому `result.txt`.
+- `--chunk-min` — длительность чанка в минутах (по умолчанию 15).
+- `--model-id` — Hugging Face model id (по умолчанию `ai-sage/GigaAM-v3`).
+- `--device` — `mps`, `cpu` или `auto`.
+- `--keep-wav` — сохранять конвертированный WAV.
+- `--work-dir` — рабочая директория для промежуточных файлов.
+
+Пример:
+
+```bash
+python -m transcribe_app.cli \
+  --input /path/to/audio.m4a \
+  --output ./output/result.txt \
+  --chunk-min 12 \
+  --device mps
+```
+
+## Задел под Docker
+
+Рекомендуется нативный запуск на macOS для MPS/Metal. В Docker на macOS MPS недоступен и скорость ниже.
+
+Если нужен Docker в будущем:
+
+- Установить зависимости внутри контейнера (ffmpeg, Python, torch CPU).
+- Пробросить входной файл и выходную директорию как volume.
+- Сохранить команду запуска аналогичной CLI выше.
+
+## Структура проекта
+
+```
+src/transcribe_app/
+  cli.py
+  config.py
+  converter.py
+  chunker.py
+  transcriber.py
+  assembler.py
+  utils.py
+```
+
+## Примечания
+
+- Формат результата:
+  `[HH:MM:SS.mmm - HH:MM:SS.mmm] Текст...`
+- Диаризация и эмоции — будущие расширения.
