@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import shutil
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -87,6 +88,11 @@ def _run_transcription(
 
         try:
             input_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+        try:
+            shutil.rmtree(chunks_dir, ignore_errors=True)
         except OSError:
             pass
 
