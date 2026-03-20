@@ -328,12 +328,8 @@ def index() -> HTMLResponse:
               </div>
               <div class="row">
                 <label style="display: flex; flex-direction: row; align-items: center; gap: 8px;">
-                  <input type="checkbox" name="use_sherpa" value="1" />
-                  <span>Использовать Sherpa-ONNX</span>
-                </label>
-                <label style="display: flex; flex-direction: row; align-items: center; gap: 8px;">
                   <input type="checkbox" name="diarize" value="1" />
-                  <span>Диаризация спикеров</span>
+                  <span>Диаризация спикеров (Sherpa-ONNX)</span>
                 </label>
                 <label>
                   Макс. спикеров
@@ -342,7 +338,7 @@ def index() -> HTMLResponse:
               </div>
               <div class="actions">
                 <button type="submit">Загрузить и транскрибировать</button>
-                <span class="hint">Результат будет сохранён в TXT с датой/временем.</span>
+                <span class="hint">Результат будет сохранён в TXT с датой/временем. Диаризация использует Sherpa-ONNX.</span>
               </div>
             </form>
             <div id="status" class="status" hidden></div>
@@ -417,10 +413,14 @@ async def upload(
     chunk_min: int = Form(15),
     model_id: str = Form("ai-sage/GigaAM-v3"),
     device: str = Form("auto"),
-    use_sherpa: str = Form("0"),
     diarize: str = Form("0"),
     max_speakers: int = Form(4),
 ) -> JSONResponse:
+    """
+    Загрузка файла и запуск транскрипции.
+    
+    При включенной диаризации автоматически используется Sherpa-ONNX.
+    """
     job_id = uuid.uuid4().hex
     filename = file.filename or "input.m4a"
     suffix = Path(filename).suffix or ".m4a"
@@ -447,6 +447,9 @@ async def upload(
                 break
             f.write(chunk)
 
+    # Диаризация автоматически включает Sherpa-ONNX
+    enable_diarization = diarize == "1"
+    
     background_tasks.add_task(
         _run_transcription,
         job_id,
@@ -456,8 +459,8 @@ async def upload(
         model_id,
         device,
         False,
-        use_sherpa == "1",
-        diarize == "1",
+        enable_diarization,  # use_sherpa = diarize
+        enable_diarization,  # diarize
         max_speakers,
     )
 

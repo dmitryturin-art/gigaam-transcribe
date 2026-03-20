@@ -9,7 +9,7 @@ from .assembler import assemble_segments
 from .chunker import chunk_wav
 from .config import AppConfig
 from .converter import convert_m4a_to_wav
-from .transcriber import GigaAMTranscriber, SherpaTranscriber
+from .transcriber import GigaAMTranscriber
 from .utils import ensure_dir
 
 logger = logging.getLogger(__name__)
@@ -27,11 +27,8 @@ def transcribe(
     keep_wav: bool = typer.Option(False, "--keep-wav"),
     work_dir: Path | None = typer.Option(None, "--work-dir"),
     
-    # Sherpa-ONNX настройки
-    use_sherpa: bool = typer.Option(False, "--use-sherpa", help="Использовать Sherpa-ONNX вместо transformers"),
-    
     # Настройки диаризации
-    diarize: bool = typer.Option(False, "--diarize", help="Включить диаризацию спикеров"),
+    diarize: bool = typer.Option(False, "--diarize", help="Включить диаризацию спикеров (используется Sherpa-ONNX)"),
     max_speakers: int = typer.Option(4, "--max-speakers", min=1, max=10, help="Максимальное количество спикеров"),
 ) -> None:
     """
@@ -39,20 +36,23 @@ def transcribe(
     
     Поддерживает два движка:
     - transformers (GigaAM-v3 через Hugging Face)
-    - Sherpa-ONNX (оптимизированный ONNX runtime)
+    - Sherpa-ONNX (оптимизированный ONNX runtime, используется для диаризации)
     
-    Диаризация спикеров доступна только с Sherpa-ONNX.
+    При включении --diarize автоматически используется Sherpa-ONNX.
     """
     from .sherpa_models import SherpaModelManager
 
+    # Диаризация автоматически включает Sherpa-ONNX
+    enable_diarization = diarize
+    
     config = AppConfig(
         model_id=model_id,
         device=device,
         chunk_minutes=chunk_min,
         keep_wav=keep_wav,
         work_dir=work_dir,
-        use_sherpa=use_sherpa,
-        diarization_enabled=diarize,
+        use_sherpa=enable_diarization,
+        diarization_enabled=enable_diarization,
         diarization_max_speakers=max_speakers,
     )
 
