@@ -14,6 +14,11 @@ fastapi==0.115.0
 uvicorn==0.30.6
 python-dotenv
 
-# Sherpa-ONNX для опциональной ASR и диаризации
-sherpa-onnx>=1.10.0
+# Диаризация: Silero VAD + Speaker Embedding + Clustering
+silero-vad>=0.4.0
+scikit-learn>=1.3.0
+speechbrain>=1.0.0
+
+# Sherpa-ONNX для опциональной ASR
+sherpa-onnx @ git+https://github.com/k2-fsa/sherpa-onnx.git
 huggingface_hub>=0.20.0

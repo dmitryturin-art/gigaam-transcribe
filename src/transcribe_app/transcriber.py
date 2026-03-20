@@ -27,6 +27,139 @@ class Segment:
     speaker: str | None = None
 
 
+@dataclass
+class SpeakerSegment:
+    speaker: str
+    start_sec: float
+    end_sec: float
+
+
+def find_dominant_speaker(
+    start: float,
+    end: float,
+    speaker_segments: List[SpeakerSegment],
+) -> str:
+    """
+    Найти доминирующего спикера для интервала.
+
+    Вычисляет перекрытие между ASR сегментом и каждым
+    сегментом диаризации, возвращает спикера с максимальным
+    перекрытием.
+    """
+    speaker_overlap: dict[str, float] = {}
+
+    for spk_seg in speaker_segments:
+        overlap_start = max(start, spk_seg.start_sec)
+        overlap_end = min(end, spk_seg.end_sec)
+
+        if overlap_start < overlap_end:
+            overlap = overlap_end - overlap_start
+            speaker_overlap[spk_seg.speaker] = speaker_overlap.get(spk_seg.speaker, 0) + overlap
+
+    if not speaker_overlap:
+        return "SPK?"
+
+    return max(speaker_overlap.items(), key=lambda x: x[1])[0]
+
+
+def assign_speakers_to_segments(
+    asr_segments: List[Segment],
+    speaker_segments: List[SpeakerSegment],
+) -> List[Segment]:
+    """
+    Сопоставить спикеров с ASR сегментами по временным интервалам.
+
+    Для каждого ASR сегмента находится доминирующий спикер
+    по максимальному перекрытию временных интервалов.
+    
+    Для стабильности меток спикеров разбиение происходит только
+    для очень длинных ASR-сегментов (>10 сек). Короткие сегменты
+    не разбиваются, чтобы избежать хаотичного перескакивания спикеров.
+    """
+    results: List[Segment] = []
+    
+    for asr_seg in asr_segments:
+        asr_duration = asr_seg.end_sec - asr_seg.start_sec
+        
+        # Находим все сегменты диаризации, которые пересекаются с этим ASR сегментом
+        overlapping_speaker_segments = []
+        for spk_seg in speaker_segments:
+            overlap_start = max(asr_seg.start_sec, spk_seg.start_sec)
+            overlap_end = min(asr_seg.end_sec, spk_seg.end_sec)
+            if overlap_start < overlap_end:
+                overlap = overlap_end - overlap_start
+                overlapping_speaker_segments.append((spk_seg, overlap_start, overlap_end, overlap))
+        
+        if not overlapping_speaker_segments:
+            # Нет перекрытий с диаризацией - назначаем SPK?
+            asr_seg.speaker = "SPK?"
+            results.append(asr_seg)
+            continue
+        
+        # Если только один спикер - просто назначаем его
+        if len(set(s[0].speaker for s in overlapping_speaker_segments)) == 1:
+            asr_seg.speaker = overlapping_speaker_segments[0][0].speaker
+            results.append(asr_seg)
+            continue
+        
+        # Несколько спикеров - разбиваем ASR сегмент ТОЛЬКО если он очень длинный (>10 сек)
+        # Это предотвращает хаотичное перескакивание спикеров на коротких сегментах
+        if asr_duration <= 10.0:
+            # Для коротких сегментов назначаем доминирующего спикера
+            asr_seg.speaker = find_dominant_speaker(asr_seg.start_sec, asr_seg.end_sec, speaker_segments)
+            results.append(asr_seg)
+            continue
+        
+        # Разбиваем длинный сегмент (>10 сек) по границам спикеров
+        boundaries = set()
+        boundaries.add(asr_seg.start_sec)
+        boundaries.add(asr_seg.end_sec)
+        
+        for spk_seg, _, _, _ in overlapping_speaker_segments:
+            if asr_seg.start_sec < spk_seg.start_sec < asr_seg.end_sec:
+                boundaries.add(spk_seg.start_sec)
+            if asr_seg.start_sec < spk_seg.end_sec < asr_seg.end_sec:
+                boundaries.add(spk_seg.end_sec)
+        
+        sorted_boundaries = sorted(boundaries)
+        
+        for j in range(len(sorted_boundaries) - 1):
+            sub_start = sorted_boundaries[j]
+            sub_end = sorted_boundaries[j + 1]
+            sub_duration = sub_end - sub_start
+            
+            if sub_duration < 0.1:
+                continue
+            
+            sub_speaker = find_dominant_speaker(sub_start, sub_end, speaker_segments)
+            
+            # Распределяем текст пропорционально длительности
+            words = asr_seg.text.split()
+            total_duration = asr_seg.end_sec - asr_seg.start_sec
+            words_per_second = len(words) / total_duration if total_duration > 0 else 0
+            
+            start_word_idx = int((sub_start - asr_seg.start_sec) * words_per_second)
+            end_word_idx = int((sub_end - asr_seg.start_sec) * words_per_second)
+            
+            start_word_idx = max(0, min(start_word_idx, len(words)))
+            end_word_idx = max(start_word_idx, min(end_word_idx, len(words)))
+            
+            sub_text = " ".join(words[start_word_idx:end_word_idx])
+            
+            # Пропускаем пустые под-сегменты
+            if not sub_text.strip():
+                continue
+            
+            results.append(Segment(
+                start_sec=round(sub_start, 3),
+                end_sec=round(sub_end, 3),
+                text=sub_text,
+                speaker=sub_speaker,
+            ))
+    
+    return results
+
+
 class _FallbackProcessor:
     def __init__(self, feature_extractor: object, tokenizer: object) -> None:
         self._feature_extractor = feature_extractor
@@ -502,13 +635,161 @@ class SherpaTranscriber:
         Returns:
             ASR сегменты с установленным полем speaker
         """
-        for asr_seg in asr_segments:
-            best_speaker = self._find_dominant_speaker(
-                asr_seg.start_sec, asr_seg.end_sec, speaker_segments
-            )
-            asr_seg.speaker = best_speaker
+        # Логирование для отладки
+        logger.info(f"=== Маппинг спикеров: {len(asr_segments)} ASR сегментов, {len(speaker_segments)} сегментов диаризации ===")
         
-        return asr_segments
+        # Статистика длин ASR сегментов
+        asr_lengths = [seg.end_sec - seg.start_sec for seg in asr_segments]
+        logger.info(f"ASR сегменты: min={min(asr_lengths):.2f}s, max={max(asr_lengths):.2f}s, avg={sum(asr_lengths)/len(asr_lengths):.2f}s")
+        
+        # Статистика длин сегментов диаризации
+        diar_lengths = [seg.end_sec - seg.start_sec for seg in speaker_segments]
+        logger.info(f"Сегменты диаризации: min={min(diar_lengths):.2f}s, max={max(diar_lengths):.2f}s, avg={sum(diar_lengths)/len(diar_lengths):.2f}s")
+        
+        # Распределение спикеров
+        speaker_counts = {}
+        for seg in speaker_segments:
+            speaker_counts[seg.speaker] = speaker_counts.get(seg.speaker, 0) + 1
+        logger.info(f"Распределение сегментов диаризации по спикерам: {speaker_counts}")
+        
+        # Разбиение ASR сегментов по границам спикеров из диаризации
+        new_asr_segments = self._split_asr_segments_by_speakers(
+            asr_segments, speaker_segments
+        )
+        
+        # Итоговая статистика
+        final_speaker_counts = {}
+        for seg in new_asr_segments:
+            final_speaker_counts[seg.speaker] = final_speaker_counts.get(seg.speaker, 0) + 1
+        logger.info(f"Итоговое распределение спикеров в ASR сегментах: {final_speaker_counts}")
+        
+        return new_asr_segments
+    
+    def _split_asr_segments_by_speakers(
+        self,
+        asr_segments: List[Segment],
+        speaker_segments: List["SpeakerSegment"],
+    ) -> List[Segment]:
+        """
+        Разбить ASR сегменты по границам спикеров из диаризации.
+        
+        Для стабильности меток спикеров разбиение происходит только
+        для очень длинных ASR-сегментов (>10 сек). Короткие сегменты
+        не разбиваются, чтобы избежать хаотичного перескакивания спикеров.
+        
+        Args:
+            asr_segments: Сегменты ASR
+            speaker_segments: Сегменты диаризации
+            
+        Returns:
+            Разбитые ASR сегменты с назначенными спикерами
+        """
+        results: List[Segment] = []
+        original_count = len(asr_segments)
+        
+        for i, asr_seg in enumerate(asr_segments):
+            asr_duration = asr_seg.end_sec - asr_seg.start_sec
+            
+            # Находим все сегменты диаризации, которые пересекаются с этим ASR сегментом
+            overlapping_speaker_segments = []
+            for spk_seg in speaker_segments:
+                overlap_start = max(asr_seg.start_sec, spk_seg.start_sec)
+                overlap_end = min(asr_seg.end_sec, spk_seg.end_sec)
+                if overlap_start < overlap_end:
+                    overlap = overlap_end - overlap_start
+                    overlapping_speaker_segments.append((spk_seg, overlap_start, overlap_end, overlap))
+            
+            if not overlapping_speaker_segments:
+                # Нет перекрытий с диаризацией - назначаем SPK?
+                asr_seg.speaker = "SPK?"
+                results.append(asr_seg)
+                continue
+            
+            # Сортируем по времени начала перекрытия
+            overlapping_speaker_segments.sort(key=lambda x: x[1])
+            
+            # Если только один спикер - просто назначаем его
+            if len(set(s[0].speaker for s in overlapping_speaker_segments)) == 1:
+                asr_seg.speaker = overlapping_speaker_segments[0][0].speaker
+                results.append(asr_seg)
+                continue
+            
+            # Несколько спикеров - разбиваем ASR сегмент ТОЛЬКО если он очень длинный (>10 сек)
+            # Это предотвращает хаотичное перескакивание спикеров на коротких сегментах
+            if asr_duration <= 10.0:
+                # Для коротких сегментов назначаем доминирующего спикера
+                asr_seg.speaker = self._find_dominant_speaker(
+                    asr_seg.start_sec, asr_seg.end_sec, speaker_segments
+                )
+                results.append(asr_seg)
+                logger.info(f"ASR сегмент {i} ({asr_duration:.2f}s): назначен спикер {asr_seg.speaker} (без разбиения)")
+                continue
+            
+            # Разбиваем длинный сегмент (>10 сек) по границам спикеров
+            # Собираем все границы спикеров внутри ASR сегмента
+            boundaries = set()
+            boundaries.add(asr_seg.start_sec)
+            boundaries.add(asr_seg.end_sec)
+            
+            for spk_seg, _, _, _ in overlapping_speaker_segments:
+                # Добавляем границы сегментов диаризации, если они внутри ASR сегмента
+                if asr_seg.start_sec < spk_seg.start_sec < asr_seg.end_sec:
+                    boundaries.add(spk_seg.start_sec)
+                if asr_seg.start_sec < spk_seg.end_sec < asr_seg.end_sec:
+                    boundaries.add(spk_seg.end_sec)
+            
+            # Сортируем границы
+            sorted_boundaries = sorted(boundaries)
+            
+            # Создаём под-сегменты
+            sub_segments_count = 0
+            words = asr_seg.text.split()
+            total_duration = asr_seg.end_sec - asr_seg.start_sec
+            words_per_second = len(words) / total_duration if total_duration > 0 else 0
+            
+            for j in range(len(sorted_boundaries) - 1):
+                sub_start = sorted_boundaries[j]
+                sub_end = sorted_boundaries[j + 1]
+                sub_duration = sub_end - sub_start
+                
+                if sub_duration < 0.1:  # Пропускаем очень короткие сегменты
+                    continue
+                
+                sub_segments_count += 1
+                
+                # Находим спикера для этого под-сегмента
+                sub_speaker = self._find_dominant_speaker(sub_start, sub_end, speaker_segments)
+                
+                # Распределяем текст пропорционально длительности
+                # Берём слова для этого под-сегмента
+                # Используем простой подход: делим текст на части пропорционально времени
+                start_word_idx = int((sub_start - asr_seg.start_sec) * words_per_second)
+                end_word_idx = int((sub_end - asr_seg.start_sec) * words_per_second)
+                
+                # Убедимся, что индексы в пределах
+                start_word_idx = max(0, min(start_word_idx, len(words)))
+                end_word_idx = max(start_word_idx, min(end_word_idx, len(words)))
+                
+                sub_text = " ".join(words[start_word_idx:end_word_idx])
+                
+                # Пропускаем пустые под-сегменты
+                if not sub_text.strip():
+                    continue
+                
+                results.append(Segment(
+                    start_sec=round(sub_start, 3),
+                    end_sec=round(sub_end, 3),
+                    text=sub_text,
+                    speaker=sub_speaker,
+                ))
+            
+            # Логирование для сегментов с несколькими спикерами
+            if sub_segments_count > 1:
+                speakers_in_segment = set(s[0].speaker for s in overlapping_speaker_segments)
+                logger.info(f"ASR сегмент {i} ({asr_duration:.2f}s) разбит на {sub_segments_count} под-сегментов со спикерами: {speakers_in_segment}")
+        
+        logger.info(f"Разбиение ASR сегментов: {original_count} -> {len(results)} сегментов")
+        return results
     
     def _find_dominant_speaker(
         self,

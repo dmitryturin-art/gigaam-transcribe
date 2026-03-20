@@ -16,7 +16,7 @@ from .assembler import assemble_segments
 from .chunker import chunk_wav
 from .config import AppConfig
 from .converter import convert_m4a_to_wav
-from .transcriber import GigaAMTranscriber, SherpaTranscriber
+from .transcriber import GigaAMTranscriber, assign_speakers_to_segments
 from .utils import ensure_dir
 
 logger = logging.getLogger(__name__)
@@ -62,10 +62,9 @@ def _run_transcription(
 ) -> None:
     job = jobs[job_id]
     job["status"] = "running"
+    config = None
     try:
-        from .sherpa_models import SherpaModelManager
-        from .sherpa_asr import SherpaASR, SherpaASRConfig
-        from .sherpa_diarizer import SherpaDiarizer, SherpaDiarizerConfig
+        from .sherpa_diarizer import SpeakerDiarizer, merge_speaker_segments
 
         config = AppConfig(
             model_id=model_id,
@@ -73,7 +72,7 @@ def _run_transcription(
             chunk_minutes=chunk_min,
             keep_wav=keep_wav,
             work_dir=WORK_DIR / job_id,
-            use_sherpa=use_sherpa,
+            use_sherpa=False,
             diarization_enabled=diarize,
             diarization_max_speakers=max_speakers,
         )
@@ -85,77 +84,29 @@ def _run_transcription(
         chunks_dir = config.work_dir / "chunks"
         chunks = list(chunk_wav(wav_path, chunks_dir, config.chunk_minutes))
 
-        # Выбор транскрайбера
-        if config.use_sherpa:
-            # Получение путей к моделям
-            model_manager = SherpaModelManager(cache_dir=config.sherpa_cache_dir)
-            model_paths = model_manager.get_model_paths()
+        # ASR: всегда GigaAMTranscriber (transformers)
+        transcriber = GigaAMTranscriber(model_id=config.model_id, device=config.device)
+        segments = transcriber.transcribe_chunks(
+            chunks,
+            progress_cb=lambda processed, total: _update_progress(job_id, processed, total),
+        )
 
-            # Проверка наличия моделей
-            if not model_paths.asr_model_complete:
-                logger.info("ASR модель не найдена, попытка загрузки...")
-                model_paths = model_manager.download_asr_model()
-
-            if config.diarization_enabled and not model_paths.speaker_embedding:
-                logger.info("Модель спикера не найдена, попытка загрузки...")
-                model_paths = model_manager.download_speaker_model()
-
-            # Создание конфигурации ASR
-            asr_config = SherpaASRConfig(
-                encoder=model_paths.asr_encoder,
-                decoder=model_paths.asr_decoder,
-                joiner=model_paths.asr_joiner,
-                tokens=model_paths.asr_tokens,
+        # Диаризация: Silero VAD + Speaker Embedding + AgglomerativeClustering
+        if config.diarization_enabled:
+            diarizer = SpeakerDiarizer(
+                max_speakers=config.diarization_max_speakers,
+                min_speaker_duration=1.0,
+                vad_threshold=0.5,
+                max_segment_duration_sec=7.0,
             )
-
-            # Создание конфигурации диаризера (если включено)
-            diarizer_config = None
-            if config.diarization_enabled and model_paths.speaker_embedding:
-                diarizer_config = SherpaDiarizerConfig(
-                    speaker_embedding_model=model_paths.speaker_embedding,
-                    max_speakers=config.diarization_max_speakers,
-                )
-            elif config.diarization_enabled:
-                logger.warning("Диаризация включена, но модель спикера не найдена")
-
-            # Создание транскрайбера
-            transcriber = SherpaTranscriber(
-                asr_config=asr_config,
-                diarizer_config=diarizer_config,
-                enable_diarization=config.diarization_enabled,
-            )
-
-            segments = transcriber.transcribe_chunks(
-                chunks,
-                wav_path_for_diarization=wav_path if config.diarization_enabled else None,
-                progress_cb=lambda processed, total: _update_progress(job_id, processed, total),
-            )
-
-        else:
-            # Существующий GigaAMTranscriber
-            transcriber = GigaAMTranscriber(model_id=config.model_id, device=config.device)
-            segments = transcriber.transcribe_chunks(
-                chunks,
-                progress_cb=lambda processed, total: _update_progress(job_id, processed, total),
-            )
+            speaker_segments = diarizer.diarize(wav_path)
+            
+            # Объединение соседних сегментов одного спикера
+            speaker_segments = merge_speaker_segments(speaker_segments, gap_threshold=0.4)
+            
+            segments = assign_speakers_to_segments(segments, speaker_segments)
 
         assemble_segments(segments, output_path)
-
-        if not config.keep_wav:
-            try:
-                wav_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-
-        try:
-            input_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-
-        try:
-            shutil.rmtree(chunks_dir, ignore_errors=True)
-        except OSError:
-            pass
 
         job["status"] = "done"
         job["progress"] = 100
@@ -163,6 +114,33 @@ def _run_transcription(
     except Exception as exc:  # pragma: no cover - runtime handling
         job["status"] = "error"
         job["error"] = str(exc)
+    finally:
+        # Очистка временных файлов после завершения (успешного или нет)
+        if config is not None and not config.keep_wav:
+            wav_path = config.work_dir / "input.wav"
+            try:
+                wav_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+        if config is not None:
+            chunks_dir = config.work_dir / "chunks"
+            try:
+                shutil.rmtree(chunks_dir, ignore_errors=True)
+            except OSError:
+                pass
+
+            # Удаляем work_dir после очистки содержимого
+            try:
+                shutil.rmtree(config.work_dir, ignore_errors=True)
+            except OSError:
+                pass
+
+        # Всегда удаляем input_path после завершения транскрипции
+        try:
+            input_path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -329,7 +307,7 @@ def index() -> HTMLResponse:
               <div class="row">
                 <label style="display: flex; flex-direction: row; align-items: center; gap: 8px;">
                   <input type="checkbox" name="diarize" value="1" />
-                  <span>Диаризация спикеров (Sherpa-ONNX)</span>
+                  <span>Диаризация спикеров (Silero VAD + Speaker Embedding)</span>
                 </label>
                 <label>
                   Макс. спикеров
@@ -338,7 +316,7 @@ def index() -> HTMLResponse:
               </div>
               <div class="actions">
                 <button type="submit">Загрузить и транскрибировать</button>
-                <span class="hint">Результат будет сохранён в TXT с датой/временем. Диаризация использует Sherpa-ONNX.</span>
+                <span class="hint">Результат будет сохранён в TXT с датой/временем. Диаризация использует Silero VAD + Speaker Embedding + Clustering.</span>
               </div>
             </form>
             <div id="status" class="status" hidden></div>
@@ -419,7 +397,7 @@ async def upload(
     """
     Загрузка файла и запуск транскрипции.
     
-    При включенной диаризации автоматически используется Sherpa-ONNX.
+    При включенной диаризации используется Silero VAD + Speaker Embedding + Clustering.
     """
     job_id = uuid.uuid4().hex
     filename = file.filename or "input.m4a"
@@ -447,7 +425,7 @@ async def upload(
                 break
             f.write(chunk)
 
-    # Диаризация автоматически включает Sherpa-ONNX
+    # Диаризация включает Silero VAD + Speaker Embedding + Clustering
     enable_diarization = diarize == "1"
     
     background_tasks.add_task(
@@ -459,8 +437,8 @@ async def upload(
         model_id,
         device,
         False,
-        enable_diarization,  # use_sherpa = diarize
-        enable_diarization,  # diarize
+        False,  # use_sherpa (ASR остаётся transformers)
+        enable_diarization,
         max_speakers,
     )
 

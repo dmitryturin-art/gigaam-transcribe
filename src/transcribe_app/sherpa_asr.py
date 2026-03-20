@@ -67,28 +67,20 @@ class SherpaASR:
         Returns:
             Настроенный экземпляр OfflineRecognizer
         """
-        # Конфигурация транскрибации
-        model_config = sherpa_onnx.OfflineTransducerModelConfig(
+        # Используем удобный метод from_transducer
+        # который принимает все параметры напрямую
+        return sherpa_onnx.OfflineRecognizer.from_transducer(
             encoder=str(self.config.encoder),
             decoder=str(self.config.decoder),
             joiner=str(self.config.joiner),
-        )
-        
-        feature_config = sherpa_onnx.OfflineFeatureConfig(
+            tokens=str(self.config.tokens),
+            num_threads=self.config.num_threads,
             sample_rate=self.config.sample_rate,
             feature_dim=self.config.feature_dim,
-        )
-        
-        recognizer_config = sherpa_onnx.OfflineRecognizerConfig(
-            model_config=model_config,
-            feature_config=feature_config,
-            num_threads=self.config.num_threads,
             decoding_method=self.config.decoding_method,
             max_active_paths=self.config.max_active_paths,
-            enable_truncation=False,  # Не обрезать длинные аудио
+            provider="cpu",  # или "coreml" для macOS
         )
-        
-        return sherpa_onnx.OfflineRecognizer(recognizer_config)
     
     def transcribe_file(self, audio_path: Path) -> List[Segment]:
         """

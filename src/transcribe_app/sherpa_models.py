@@ -45,17 +45,26 @@ class SherpaModelManager:
     2. Hugging Face Hub (для загрузки)
     
     Модели:
-    - ASR: k2-fsa/sherpa-onnx-gigaam-v3
-    - Speaker Embedding: k2-fsa/speaker-reid-model
+    - ASR: istupakov/gigaam-v3-onnx (GigaAM-v3 RNN-T в формате ONNX)
+    - Speaker Embedding: csukuangfj/speaker-embedding-models (3Dspeaker для мультиязычной поддержки)
     """
     
     # HF репозитории с моделями
-    HF_ASR_MODEL_ID = "k2-fsa/sherpa-onnx-gigaam-v3"
-    HF_SPEAKER_MODEL_ID = "k2-fsa/speaker-reid-model"
+    # GigaAM-v3 ONNX от istupakov (содержит правильные метаданные)
+    HF_ASR_MODEL_ID = "istupakov/gigaam-v3-onnx"
+    # Мультиязычная модель speaker embedding (поддерживает RU/EN/ZH)
+    HF_SPEAKER_MODEL_ID = "csukuangfj/speaker-embedding-models"
     
     # Имена файлов в репозиториях
-    ASR_FILES = ["encoder.onnx", "decoder.onnx", "joiner.onnx", "tokens.txt"]
-    SPEAKER_FILES = ["speaker-embedding-model.onnx"]
+    # Для gigaam-v3-onnx: используем RNN-T модель (полная версия, не int8)
+    ASR_FILES = [
+        "v3_rnnt_encoder.onnx",
+        "v3_rnnt_decoder.onnx",
+        "v3_rnnt_joint.onnx",
+        "v3_vocab.txt",
+    ]
+    # 3Dspeaker CAM++ модель с поддержкой нескольких языков
+    SPEAKER_FILES = ["3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx"]
     
     def __init__(self, cache_dir: Path | None = None) -> None:
         """
@@ -84,12 +93,13 @@ class SherpaModelManager:
         """
         paths = SherpaModelPaths()
         
-        # Проверка ASR модели
+        # Проверка ASR модели (gigaam-v3-onnx структура)
         if self.asr_model_dir.exists():
-            encoder = self.asr_model_dir / "encoder.onnx"
-            decoder = self.asr_model_dir / "decoder.onnx"
-            joiner = self.asr_model_dir / "joiner.onnx"
-            tokens = self.asr_model_dir / "tokens.txt"
+            # RNN-T модель
+            encoder = self.asr_model_dir / "v3_rnnt_encoder.onnx"
+            decoder = self.asr_model_dir / "v3_rnnt_decoder.onnx"
+            joiner = self.asr_model_dir / "v3_rnnt_joint.onnx"
+            tokens = self.asr_model_dir / "v3_vocab.txt"
             
             if encoder.exists():
                 paths.asr_encoder = encoder
@@ -102,7 +112,7 @@ class SherpaModelManager:
         
         # Проверка модели speaker embedding
         if self.speaker_model_dir.exists():
-            speaker_model = self.speaker_model_dir / "speaker-embedding-model.onnx"
+            speaker_model = self.speaker_model_dir / "3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx"
             if speaker_model.exists():
                 paths.speaker_embedding = speaker_model
         

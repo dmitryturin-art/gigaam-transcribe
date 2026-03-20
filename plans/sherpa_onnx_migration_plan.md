@@ -7,17 +7,57 @@
 - **Диаризация**: Планировалась через `pyannote.audio` (требует HF токен, принятие лицензии)
 - **Зависимости**: `torch`, `transformers`, `pyannote.audio`, `accelerate`
 
-### Целевое состояние с Sherpa-ONNX
-- **ASR**: GigaAM-v3 в формате ONNX через `sherpa-onnx` (готовая модель в экосистеме k2-fsa)
-- **Диаризация**: Встроенная поддержка через `sherpa-onnx` с моделью speaker embedding
-- **Зависимости**: `sherpa-onnx` (единый пакет, без HF токенов)
+### Целевое состояние (гибрид)
+- **ASR**: GigaAM-v3 через `transformers` (текущая рабочая модель)
+- **Диаризация**: Sherpa-ONNX speaker embedding + clustering
+- **Зависимости**: `transformers` + `sherpa-onnx`
 
-### Преимущества миграции
-1. **Отсутствие HF токенов** - упрощение деплоя и использования
-2. **Меньший размер моделей** - ONNX модели компактнее
-3. **Оптимизированная производительность** - ONNX runtime эффективнее на macOS
-4. **Единый пакет** - проще управление зависимостями
-5. **Встроенная диаризация** - согласованный API для ASR и диаризации
+### Преимущества гибридного подхода
+1. **Отсутствие HF токенов для диаризации** - упрощение для пользователей
+2. **Стабильный ASR** - проверенная модель `ai-sage/GigaAM-v3` без проблем metadata
+3. **Меньший размер моделей диаризации** - Sherpa-ONNX компактнее pyannote
+4. **Оптимизированная производительность** - диаризация на ONNX runtime
+5. **Разделение рисков** - ASR и диаризация независимы
+
+---
+
+## 1.1) Сравнение: Sherpa-ONNX (диаризация) vs pyannote.audio
+
+| Критерий | Sherpa-ONNX | pyannote.audio 3.1 |
+|----------|-------------|-------------------|
+| **HF токен** | Не требуется | Требуется (обязательно) |
+| **Лицензия** | Открытая (Apache 2.0) | Требует принятия лицензии HF |
+| **Модель ASR** | Не входит (используем transformers) | Не включает ASR |
+| **Диаризация** | Speaker embedding (Clustering) | End-to-End pipeline |
+| **Размер модели** | ~200MB (SPK) | ~1.5GB (диаризация) |
+| **Зависимости** | sherpa-onnx | torch, pyannote.audio, transformers |
+| **Производительность** | Быстрее (ONNX runtime) | Медленнее (PyTorch) |
+| **Поддержка языков** | Мультиязычная (RU/EN/ZH) | Преимущественно EN |
+| **Интеграция** | Отдельный шаг перед сборкой | Отдельный pipeline |
+| **Точность диаризации** | Хорошая (Clustering) | Отличная (Neural pipeline) |
+
+### Выводы сравнения
+
+**Sherpa-ONNX оптимальнее когда:**
+- Нужна простая установка без HF токенов
+- Требуется компактное решение (ASR + диаризация в одном пакете)
+- Важна производительность на CPU/MPS
+- Нужна поддержка русского языка из коробки
+
+**pyannote.audio оптимальнее когда:**
+- Требуется максимальная точность диаризации
+- HF токен уже настроен
+- Есть GPU для ускорения PyTorch
+- Нужна поддержка сложных сценариев (пере speaking, шум)
+
+### Итоговое решение
+
+Для проекта gigaam-transcribe выбран **гибрид (ASR transformers + Sherpa-ONNX диаризация)** потому что:
+1. ✅ Sherpa-ONNX не требует HF токенов для диаризации
+2. ✅ ASR через transformers стабилен
+3. ✅ Компактная диаризация
+4. ✅ Мультиязычная speaker embedding модель
+5. ✅ Минимальные изменения в текущем ASR
 
 ---
 
@@ -25,23 +65,17 @@
 
 ### 2.1 Модели Sherpa-ONNX
 
-#### ASR Модель: GigaAM-v3 ONNX
+#### ASR Модель: transformers
 ```
-Модель: k2-fsa/sherpa-onnx-gigaam-v3
-Компоненты:
-  - encoder.onnx
-  - decoder.onnx
-  - joiner.onnx
-  - tokens.txt
-  - language_model.pt (опционально)
+Модель: ai-sage/GigaAM-v3
 ```
 
 #### Диаризация: Speaker Embedding
 ```
-Модель: k2-fsa/speaker-reid-model
+Модель: csukuangfj/speaker-embedding-models
 Компоненты:
-  - speaker-embedding-model.onnx
-  - config.json
+  - 3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx
+  # Мультиязычная модель с поддержкой RU/EN/ZH
 ```
 
 ### 2.2 Поток данных
@@ -52,7 +86,7 @@ flowchart TD
     B --> C{Diarization enabled?}
     
     C -->|Yes| D[Sherpa-ONNX Diarizer]
-    C -->|No| E[Sherpa-ONNX ASR]
+    C -->|No| E[ASR через transformers]
     
     D --> E
     E --> F[ASR транскрибация чанков]
@@ -119,8 +153,7 @@ src/transcribe_app/
 requirements.txt:
   + sherpa-onnx
   - pyannote.audio (опционально, можно оставить для сравнения)
-  - torch (можно оставить для других задач)
-  - transformers (можно оставить для других задач)
+  + transformers (уже используется для ASR)
 ```
 
 ---

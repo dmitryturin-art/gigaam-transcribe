@@ -9,7 +9,7 @@ from .assembler import assemble_segments
 from .chunker import chunk_wav
 from .config import AppConfig
 from .converter import convert_m4a_to_wav
-from .transcriber import GigaAMTranscriber
+from .transcriber import GigaAMTranscriber, assign_speakers_to_segments
 from .utils import ensure_dir
 
 logger = logging.getLogger(__name__)
@@ -28,31 +28,28 @@ def transcribe(
     work_dir: Path | None = typer.Option(None, "--work-dir"),
     
     # Настройки диаризации
-    diarize: bool = typer.Option(False, "--diarize", help="Включить диаризацию спикеров (используется Sherpa-ONNX)"),
+    diarize: bool = typer.Option(False, "--diarize", help="Включить диаризацию спикеров (Silero VAD + Speaker Embedding)"),
     max_speakers: int = typer.Option(4, "--max-speakers", min=1, max=10, help="Максимальное количество спикеров"),
 ) -> None:
     """
     Транскрибация M4A в текст с таймкодами.
     
-    Поддерживает два движка:
-    - transformers (GigaAM-v3 через Hugging Face)
-    - Sherpa-ONNX (оптимизированный ONNX runtime, используется для диаризации)
+    Поддерживает два режима:
+    - ASR: transformers (GigaAM-v3 через Hugging Face)
+    - Диаризация: Silero VAD + Speaker Embedding + Clustering (опционально)
     
-    При включении --diarize автоматически используется Sherpa-ONNX.
+    При включении --diarize выполняется диаризация поверх результата ASR.
     """
-    from .sherpa_models import SherpaModelManager
+    from .sherpa_diarizer import SpeakerDiarizer, merge_speaker_segments
 
-    # Диаризация автоматически включает Sherpa-ONNX
-    enable_diarization = diarize
-    
     config = AppConfig(
         model_id=model_id,
         device=device,
         chunk_minutes=chunk_min,
         keep_wav=keep_wav,
         work_dir=work_dir,
-        use_sherpa=enable_diarization,
-        diarization_enabled=enable_diarization,
+        use_sherpa=False,
+        diarization_enabled=diarize,
         diarization_max_speakers=max_speakers,
     )
 
@@ -67,58 +64,24 @@ def transcribe(
     chunks_dir = config.work_dir / "chunks"
     chunks = list(chunk_wav(wav_path, chunks_dir, config.chunk_minutes))
 
-    # Выбор транскрайбера
-    if config.use_sherpa:
-        from .sherpa_asr import SherpaASR, SherpaASRConfig
-        from .sherpa_diarizer import SherpaDiarizer, SherpaDiarizerConfig
+    # ASR: всегда GigaAMTranscriber (transformers)
+    transcriber = GigaAMTranscriber(model_id=config.model_id, device=config.device)
+    segments = transcriber.transcribe_chunks(chunks)
 
-        # Получение путей к моделям
-        model_manager = SherpaModelManager(cache_dir=config.sherpa_cache_dir)
-        model_paths = model_manager.get_model_paths()
-
-        # Проверка наличия моделей
-        if not model_paths.asr_model_complete:
-            logger.info("ASR модель не найдена, попытка загрузки...")
-            model_paths = model_manager.download_asr_model()
-
-        if config.diarization_enabled and not model_paths.speaker_embedding:
-            logger.info("Модель спикера не найдена, попытка загрузки...")
-            model_paths = model_manager.download_speaker_model()
-
-        # Создание конфигурации ASR
-        asr_config = SherpaASRConfig(
-            encoder=model_paths.asr_encoder,
-            decoder=model_paths.asr_decoder,
-            joiner=model_paths.asr_joiner,
-            tokens=model_paths.asr_tokens,
+    # Диаризация: Silero VAD + Speaker Embedding + AgglomerativeClustering
+    if config.diarization_enabled:
+        diarizer = SpeakerDiarizer(
+            max_speakers=config.diarization_max_speakers,
+            min_speaker_duration=1.0,
+            vad_threshold=0.5,
+            max_segment_duration_sec=7.0,
         )
-
-        # Создание конфигурации диаризера (если включено)
-        diarizer_config = None
-        if config.diarization_enabled and model_paths.speaker_embedding:
-            diarizer_config = SherpaDiarizerConfig(
-                speaker_embedding_model=model_paths.speaker_embedding,
-                max_speakers=config.diarization_max_speakers,
-            )
-        elif config.diarization_enabled:
-            logger.warning("Диаризация включена, но модель спикера не найдена")
-
-        # Создание транскрайбера
-        transcriber = SherpaTranscriber(
-            asr_config=asr_config,
-            diarizer_config=diarizer_config,
-            enable_diarization=config.diarization_enabled,
-        )
-
-        segments = transcriber.transcribe_chunks(
-            chunks,
-            wav_path_for_diarization=wav_path if config.diarization_enabled else None,
-        )
-
-    else:
-        # Существующий GigaAMTranscriber
-        transcriber = GigaAMTranscriber(model_id=config.model_id, device=config.device)
-        segments = transcriber.transcribe_chunks(chunks)
+        speaker_segments = diarizer.diarize(wav_path)
+        
+        # Объединение соседних сегментов одного спикера
+        speaker_segments = merge_speaker_segments(speaker_segments, gap_threshold=0.4)
+        
+        segments = assign_speakers_to_segments(segments, speaker_segments)
 
     assemble_segments(segments, output)
 
