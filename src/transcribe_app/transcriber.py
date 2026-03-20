@@ -24,6 +24,7 @@ class Segment:
     start_sec: float
     end_sec: float
     text: str
+    speaker: str | None = None
 
 
 class _FallbackProcessor:
@@ -390,3 +391,160 @@ class GigaAMTranscriber:
                 progress_cb(processed, total)
 
         return segments
+
+
+# =============================================================================
+# Sherpa-ONNX Transcriber
+# =============================================================================
+
+class SherpaTranscriber:
+    """
+    Транскрайбер на базе Sherpa-ONNX с опциональной диаризацией.
+    
+    Объединяет ASR транскрибацию и диаризацию спикеров в единый пайплайн.
+    
+    Пример использования:
+        from .sherpa_asr import SherpaASR, SherpaASRConfig
+        from .sherpa_diarizer import SherpaDiarizer, SherpaDiarizerConfig
+        
+        asr_config = SherpaASRConfig(
+            encoder=Path("models/encoder.onnx"),
+            decoder=Path("models/decoder.onnx"),
+            joiner=Path("models/joiner.onnx"),
+            tokens=Path("models/tokens.txt"),
+        )
+        
+        diarizer_config = SherpaDiarizerConfig(
+            speaker_embedding_model=Path("models/speaker-embedding.onnx"),
+            max_speakers=4,
+        )
+        
+        transcriber = SherpaTranscriber(
+            asr_config=asr_config,
+            diarizer_config=diarizer_config,
+            enable_diarization=True,
+        )
+        
+        segments = transcriber.transcribe_chunks(chunks, wav_path_for_diarization=wav_path)
+    """
+    
+    def __init__(
+        self,
+        asr_config: "SherpaASRConfig",
+        diarizer_config: "SherpaDiarizerConfig | None" = None,
+        enable_diarization: bool = False,
+    ) -> None:
+        """
+        Инициализировать SherpaTranscriber.
+        
+        Args:
+            asr_config: Конфигурация ASR
+            diarizer_config: Конфигурация диаризера (опционально)
+            enable_diarization: Включить ли диаризацию
+        """
+        from .sherpa_asr import SherpaASR
+        from .sherpa_diarizer import SherpaDiarizer, merge_speaker_segments
+        
+        self.asr = SherpaASR(asr_config)
+        self.diarizer = SherpaDiarizer(diarizer_config) if diarizer_config else None
+        self.enable_diarization = enable_diarization
+        self._merge_speaker_segments = merge_speaker_segments
+    
+    def transcribe_chunks(
+        self,
+        chunks: Iterable[ChunkInfo],
+        wav_path_for_diarization: Path | None = None,
+        progress_cb: Callable[[int, int], None] | None = None,
+    ) -> List[Segment]:
+        """
+        Транскрибировать чанки с опциональной диаризацией.
+        
+        Args:
+            chunks: Список чанков для транскрибации
+            wav_path_for_diarization: Путь к WAV файлу для диаризации
+            progress_cb: Callback для обновления прогресса
+            
+        Returns:
+            Список сегментов с текстом и спикерами
+        """
+        # Шаг 1: ASR транскрибация
+        asr_segments = self.asr.transcribe_chunks(chunks, progress_cb)
+        
+        # Шаг 2: Диаризация (если включена)
+        if self.enable_diarization and self.diarizer and wav_path_for_diarization:
+            speaker_segments = self.diarizer.diarize(wav_path_for_diarization)
+            
+            # Объединение соседних сегментов одного спикера
+            speaker_segments = self._merge_speaker_segments(speaker_segments)
+            
+            # Шаг 3: Мэппинг спикеров к ASR сегментам
+            asr_segments = self._map_speakers_to_segments(
+                asr_segments, speaker_segments
+            )
+        
+        return asr_segments
+    
+    def _map_speakers_to_segments(
+        self,
+        asr_segments: List[Segment],
+        speaker_segments: List["SpeakerSegment"],
+    ) -> List[Segment]:
+        """
+        Сопоставить спикеров с ASR сегментами по временным интервалам.
+        
+        Для каждого ASR сегмента находится доминирующий спикер
+        по максимальному перекрытию временных интервалов.
+        
+        Args:
+            asr_segments: Сегменты ASR
+            speaker_segments: Сегменты диаризации
+            
+        Returns:
+            ASR сегменты с установленным полем speaker
+        """
+        for asr_seg in asr_segments:
+            best_speaker = self._find_dominant_speaker(
+                asr_seg.start_sec, asr_seg.end_sec, speaker_segments
+            )
+            asr_seg.speaker = best_speaker
+        
+        return asr_segments
+    
+    def _find_dominant_speaker(
+        self,
+        start: float,
+        end: float,
+        speaker_segments: List["SpeakerSegment"],
+    ) -> str:
+        """
+        Найти доминирующего спикера для интервала.
+        
+        Вычисляет перекрытие между ASR сегментом и каждым
+        сегментом диаризации, возвращает спикера с максимальным
+        перекрытием.
+        
+        Args:
+            start: Начало ASR сегмента
+            end: Конец ASR сегмента
+            speaker_segments: Сегменты диаризации
+            
+        Returns:
+            Идентификатор спикера (например, "SPK1") или "SPK?" если не найдено
+        """
+        speaker_overlap: dict[str, float] = {}
+        
+        for spk_seg in speaker_segments:
+            # Вычисление перекрытия
+            overlap_start = max(start, spk_seg.start_sec)
+            overlap_end = min(end, spk_seg.end_sec)
+            
+            if overlap_start < overlap_end:
+                overlap = overlap_end - overlap_start
+                speaker_overlap[spk_seg.speaker] = (
+                    speaker_overlap.get(spk_seg.speaker, 0) + overlap
+                )
+        
+        if not speaker_overlap:
+            return "SPK?"
+        
+        return max(speaker_overlap.items(), key=lambda x: x[1])[0]

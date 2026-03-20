@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import re
 import shutil
 import uuid
@@ -15,8 +16,10 @@ from .assembler import assemble_segments
 from .chunker import chunk_wav
 from .config import AppConfig
 from .converter import convert_m4a_to_wav
-from .transcriber import GigaAMTranscriber
+from .transcriber import GigaAMTranscriber, SherpaTranscriber
 from .utils import ensure_dir
+
+logger = logging.getLogger(__name__)
 
 BASE_DIR = Path(__file__).resolve().parents[2]
 OUTPUTS_DIR = BASE_DIR / "outputs"
@@ -53,16 +56,26 @@ def _run_transcription(
     model_id: str,
     device: str,
     keep_wav: bool,
+    use_sherpa: bool = False,
+    diarize: bool = False,
+    max_speakers: int = 4,
 ) -> None:
     job = jobs[job_id]
     job["status"] = "running"
     try:
+        from .sherpa_models import SherpaModelManager
+        from .sherpa_asr import SherpaASR, SherpaASRConfig
+        from .sherpa_diarizer import SherpaDiarizer, SherpaDiarizerConfig
+
         config = AppConfig(
             model_id=model_id,
             device=device,
             chunk_minutes=chunk_min,
             keep_wav=keep_wav,
             work_dir=WORK_DIR / job_id,
+            use_sherpa=use_sherpa,
+            diarization_enabled=diarize,
+            diarization_max_speakers=max_speakers,
         )
         ensure_dir(config.work_dir)
 
@@ -72,11 +85,59 @@ def _run_transcription(
         chunks_dir = config.work_dir / "chunks"
         chunks = list(chunk_wav(wav_path, chunks_dir, config.chunk_minutes))
 
-        transcriber = GigaAMTranscriber(model_id=config.model_id, device=config.device)
-        segments = transcriber.transcribe_chunks(
-            chunks,
-            progress_cb=lambda processed, total: _update_progress(job_id, processed, total),
-        )
+        # Выбор транскрайбера
+        if config.use_sherpa:
+            # Получение путей к моделям
+            model_manager = SherpaModelManager(cache_dir=config.sherpa_cache_dir)
+            model_paths = model_manager.get_model_paths()
+
+            # Проверка наличия моделей
+            if not model_paths.asr_model_complete:
+                logger.info("ASR модель не найдена, попытка загрузки...")
+                model_paths = model_manager.download_asr_model()
+
+            if config.diarization_enabled and not model_paths.speaker_embedding:
+                logger.info("Модель спикера не найдена, попытка загрузки...")
+                model_paths = model_manager.download_speaker_model()
+
+            # Создание конфигурации ASR
+            asr_config = SherpaASRConfig(
+                encoder=model_paths.asr_encoder,
+                decoder=model_paths.asr_decoder,
+                joiner=model_paths.asr_joiner,
+                tokens=model_paths.asr_tokens,
+            )
+
+            # Создание конфигурации диаризера (если включено)
+            diarizer_config = None
+            if config.diarization_enabled and model_paths.speaker_embedding:
+                diarizer_config = SherpaDiarizerConfig(
+                    speaker_embedding_model=model_paths.speaker_embedding,
+                    max_speakers=config.diarization_max_speakers,
+                )
+            elif config.diarization_enabled:
+                logger.warning("Диаризация включена, но модель спикера не найдена")
+
+            # Создание транскрайбера
+            transcriber = SherpaTranscriber(
+                asr_config=asr_config,
+                diarizer_config=diarizer_config,
+                enable_diarization=config.diarization_enabled,
+            )
+
+            segments = transcriber.transcribe_chunks(
+                chunks,
+                wav_path_for_diarization=wav_path if config.diarization_enabled else None,
+                progress_cb=lambda processed, total: _update_progress(job_id, processed, total),
+            )
+
+        else:
+            # Существующий GigaAMTranscriber
+            transcriber = GigaAMTranscriber(model_id=config.model_id, device=config.device)
+            segments = transcriber.transcribe_chunks(
+                chunks,
+                progress_cb=lambda processed, total: _update_progress(job_id, processed, total),
+            )
 
         assemble_segments(segments, output_path)
 
@@ -265,6 +326,20 @@ def index() -> HTMLResponse:
                   <input type="text" name="device" value="auto" />
                 </label>
               </div>
+              <div class="row">
+                <label style="display: flex; flex-direction: row; align-items: center; gap: 8px;">
+                  <input type="checkbox" name="use_sherpa" value="1" />
+                  <span>Использовать Sherpa-ONNX</span>
+                </label>
+                <label style="display: flex; flex-direction: row; align-items: center; gap: 8px;">
+                  <input type="checkbox" name="diarize" value="1" />
+                  <span>Диаризация спикеров</span>
+                </label>
+                <label>
+                  Макс. спикеров
+                  <input type="number" name="max_speakers" value="4" min="1" max="10" />
+                </label>
+              </div>
               <div class="actions">
                 <button type="submit">Загрузить и транскрибировать</button>
                 <span class="hint">Результат будет сохранён в TXT с датой/временем.</span>
@@ -342,6 +417,9 @@ async def upload(
     chunk_min: int = Form(15),
     model_id: str = Form("ai-sage/GigaAM-v3"),
     device: str = Form("auto"),
+    use_sherpa: str = Form("0"),
+    diarize: str = Form("0"),
+    max_speakers: int = Form(4),
 ) -> JSONResponse:
     job_id = uuid.uuid4().hex
     filename = file.filename or "input.m4a"
@@ -378,6 +456,9 @@ async def upload(
         model_id,
         device,
         False,
+        use_sherpa == "1",
+        diarize == "1",
+        max_speakers,
     )
 
     return JSONResponse({"job_id": job_id})
