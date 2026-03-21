@@ -4,7 +4,7 @@
 
 **Особенности:**
 - ASR через transformers (GigaAM-v3)
-- Опциональная диаризация спикеров (Silero VAD + SpeechBrain embedding + AgglomerativeClustering)
+- Опциональная диаризация спикеров (pyannote.audio)
 - Конвертация в WAV, чанкинг 10–20 минут
 - Сборка текста с таймкодами и метками спикеров
 
@@ -80,19 +80,25 @@ python3 -m uvicorn src.transcribe_app.webapp:app --host 0.0.0.0 --port 8000 --en
 
 **Текущий пайплайн диаризации:**
 
-1. **Silero VAD** — детекция голосовой активности, выделение речевых сегментов
-2. **SpeechBrain embedding** — извлечение векторных представлений (эмбеддингов) для каждого речевого сегмента
-3. **AgglomerativeClustering** (scikit-learn) — кластеризация эмбеддингов для определения спикеров
+1. **pyannote.audio** — state-of-the-art модель для диаризации спикеров
+   - Segmentation: детекция границ речи и спикеров
+   - Embedding: извлечение speaker embeddings (x-vectors)
+   - Clustering: спектральная кластеризация
+
+**Требования:**
+- Требуется токен Hugging Face (`HF_TOKEN`) с принятыми лицензиями:
+  - [pyannote/speaker-diarization-3.1](https://huggingface.co/pyannote/speaker-diarization-3.1)
+  - [pyannote/segmentation-3.0](https://huggingface.co/pyannote/segmentation-3.0)
+- Установите переменную окружения: `export HF_TOKEN=your_token`
 
 **Примечания:**
-- При первом запуске с `--diarize` модели Silero VAD и SpeechBrain автоматически загружаются в кэш
 - Качество диаризации может требовать настройки: спикеры иногда «перескакивают» при схожих голосах или плохом качестве аудио
 - Для улучшения результатов рекомендуется тестировать разные значения `--max-speakers`
+- Модели pyannote.audio загружаются автоматически при первом запуске (~500MB)
 
 **Зависимости для диаризации:**
-- `silero-vad` — модель детекции голосовой активности
-- `speechbrain` — модель извлечения speaker embedding
-- `scikit-learn` — алгоритм кластеризации
+- `pyannote.audio` — библиотека для диаризации
+- `huggingface_hub` — доступ к моделям через Hugging Face
 
 Пример с диаризацией:
 
@@ -132,13 +138,14 @@ src/transcribe_app/
   config.py              # Конфигурация приложения
   converter.py           # Конвертация M4A/MP3 → WAV
   chunker.py             # Разбиение WAV на чанки
-  transcriber.py         # Транскрибация (GigaAMTranscriber, SherpaTranscriber)
+  transcriber.py         # Транскрибация (GigaAMTranscriber)
+  diarizer.py            # Диаризация спикеров (pyannote.audio)
   assembler.py           # Сборка сегментов в итоговый текст
   utils.py               # Утилиты (форматирование таймкодов)
   
-  # Sherpa-ONNX модули
+  # Sherpa-ONNX модули (для ASR)
   sherpa_models.py       # Управление загрузкой моделей
-  sherpa_diarizer.py     # Диаризация спикеров (speaker embedding)
+  sherpa_asr.py          # ASR через sherpa-onnx
 ```
 
 ## Формат результата
@@ -158,14 +165,15 @@ src/transcribe_app/
 
 ## Примечания
 
-- Модели Silero VAD и SpeechBrain загружаются автоматически при первом запуске с `--diarize`
+- Требуется HF_TOKEN для диаризации (см. выше)
 - Диаризация работает поверх ASR результата (transformers)
 - Диаризация определяет спикеров автоматически, но можно ограничить через `--max-speakers`
 - **Текущее качество:** диаризация работает, но возможны «перескакивания» спикеров при схожих голосах
-- Для улучшения качества можно экспериментировать с параметрами кластеризации и порогом VAD
+- Модели pyannote.audio загружаются автоматически (~500MB)
 
 ## Известные ограничения
 
 - Диаризация может ошибаться при большом количестве спикеров с похожими голосами
 - Качество зависит от чистоты аудио и наличия шумов
 - Для записи с одним спикером диаризация может создавать ложные разделения
+- Требуется HF_TOKEN с принятыми лицензиями pyannote/speaker-diarization-3.1 и pyannote/segmentation-3.0
