@@ -22,10 +22,18 @@ from huggingface_hub import login
 from pyannote.audio import Pipeline
 
 # Исправление ошибки weights_only load failed в PyTorch 2.6+
-# Добавляем TorchVersion в безопасные глобальные объекты
+# Добавляем необходимые классы pyannote в безопасные глобальные объекты
 try:
     from torch.torch_version import TorchVersion
     torch.serialization.add_safe_globals([TorchVersion])
+except (ImportError, AttributeError):
+    pass
+
+# Добавляем классы pyannote.audio в безопасные глобальные объекты
+try:
+    from pyannote.audio.core.task import Specifications
+    from pyannote.audio.core.model import Model
+    torch.serialization.add_safe_globals([Specifications, Model])
 except (ImportError, AttributeError):
     pass
 
