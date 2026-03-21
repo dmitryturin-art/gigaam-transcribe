@@ -317,9 +317,151 @@ def find_dominant_speaker(
     return max(speaker_overlap.items(), key=lambda x: x[1])[0]
 
 
+def split_segment_by_speakers(
+    asr_segment,
+    speaker_segments: list,
+    min_segment_duration: float = 3.0,
+) -> list:
+    """
+    Разбить ASR-сегмент на части по границам смены спикеров.
+    
+    Если ASR-сегмент перекрывается с несколькими сегментами диаризации
+    разных спикеров, разбивает его на части. Текст распределяется
+    пропорционально длительности каждой части с учетом границ слов.
+    
+    Временные метки берутся из исходного ASR-сегмента, а не из диаризации,
+    чтобы избежать разрыва слов.
+    
+    Args:
+        asr_segment: ASR сегмент для разбиения
+        speaker_segments: Список сегментов диаризации
+        min_segment_duration: Минимальная длительность сегмента (сек)
+        
+    Returns:
+        Список сегментов (может быть один, если смены спикера нет)
+    """
+    from .transcriber import Segment
+    
+    # Найти все сегменты диаризации, которые перекрываются с ASR-сегментом
+    overlapping = []
+    for spk_seg in speaker_segments:
+        overlap_start = max(asr_segment.start_sec, spk_seg.start_sec)
+        overlap_end = min(asr_segment.end_sec, spk_seg.end_sec)
+        
+        if overlap_start < overlap_end:
+            overlapping.append({
+                'speaker': spk_seg.speaker,
+                'start': overlap_start,
+                'end': overlap_end,
+                'duration': overlap_end - overlap_start
+            })
+    
+    if not overlapping:
+        # Нет перекрытий - возвращаем исходный сегмент с неизвестным спикером
+        asr_segment.speaker = "SPK?"
+        return [asr_segment]
+    
+    # Сортировка по времени начала
+    overlapping.sort(key=lambda x: x['start'])
+    
+    # Если только один спикер - не разбиваем
+    unique_speakers = set(o['speaker'] for o in overlapping)
+    if len(unique_speakers) == 1:
+        asr_segment.speaker = overlapping[0]['speaker']
+        return [asr_segment]
+    
+    # Объединить соседние сегменты одного спикера
+    merged = [overlapping[0]]
+    for curr in overlapping[1:]:
+        last = merged[-1]
+        # Если тот же спикер и сегменты близко - объединяем
+        if curr['speaker'] == last['speaker'] and curr['start'] - last['end'] < 1.0:
+            merged[-1] = {
+                'speaker': last['speaker'],
+                'start': last['start'],
+                'end': max(last['end'], curr['end']),
+                'duration': max(last['end'], curr['end']) - last['start']
+            }
+        else:
+            merged.append(curr)
+    
+    # Фильтровать слишком короткие сегменты
+    merged = [m for m in merged if m['duration'] >= min_segment_duration]
+    
+    if not merged:
+        # Все сегменты слишком короткие - возвращаем исходный
+        asr_segment.speaker = find_dominant_speaker(
+            asr_segment.start_sec, asr_segment.end_sec, speaker_segments
+        )
+        return [asr_segment]
+    
+    # Если после фильтрации остался один спикер - не разбиваем
+    unique_speakers = set(m['speaker'] for m in merged)
+    if len(unique_speakers) == 1:
+        asr_segment.speaker = merged[0]['speaker']
+        return [asr_segment]
+    
+    # Разбить текст пропорционально длительности с учетом границ слов
+    total_duration = asr_segment.end_sec - asr_segment.start_sec
+    text = asr_segment.text
+    words = text.split()
+    total_words = len(words)
+    
+    if total_words == 0:
+        # Пустой текст
+        asr_segment.speaker = merged[0]['speaker']
+        return [asr_segment]
+    
+    results = []
+    word_index = 0
+    current_time = asr_segment.start_sec
+    
+    for i, part in enumerate(merged):
+        # Вычислить количество слов для этой части
+        ratio = part['duration'] / total_duration if total_duration > 0 else 1.0 / len(merged)
+        part_words_count = int(total_words * ratio)
+        
+        # Для последней части - взять все оставшиеся слова
+        if i == len(merged) - 1:
+            part_words_count = total_words - word_index
+        
+        # Минимум 1 слово на сегмент
+        if part_words_count < 1 and word_index < total_words:
+            part_words_count = 1
+        
+        # Извлечь слова для этой части
+        part_words = words[word_index:word_index + part_words_count]
+        word_index += part_words_count
+        
+        # Если слов нет - пропускаем
+        if not part_words:
+            continue
+        
+        part_text = " ".join(part_words)
+        
+        # Вычислить временные метки для этой части на основе ASR-сегмента
+        # Используем пропорцию слов, а не времени диаризации
+        part_duration = total_duration * (len(part_words) / total_words)
+        part_start = current_time
+        part_end = min(current_time + part_duration, asr_segment.end_sec)
+        current_time = part_end
+        
+        # Создать новый сегмент
+        new_segment = Segment(
+            start_sec=part_start,
+            end_sec=part_end,
+            text=part_text,
+            speaker=part['speaker']
+        )
+        results.append(new_segment)
+    
+    return results if results else [asr_segment]
+
+
 def assign_speakers_to_segments(
     asr_segments: list,
     speaker_segments: list,
+    split_on_speaker_change: bool = True,
 ) -> list:
     """
     Сопоставить спикеров с ASR сегментами по временным интервалам.
@@ -327,9 +469,13 @@ def assign_speakers_to_segments(
     Для каждого ASR сегмента находится доминирующий спикер
     по максимальному перекрытию временных интервалов.
     
+    Если split_on_speaker_change=True, длинные ASR-сегменты,
+    содержащие речь нескольких спикеров, будут разбиты на части.
+    
     Args:
         asr_segments: Список ASR сегментов
         speaker_segments: Список сегментов диаризации
+        split_on_speaker_change: Разбивать ли сегменты при смене спикера
         
     Returns:
         Список ASR сегментов с назначенными спикерами
@@ -353,10 +499,15 @@ def assign_speakers_to_segments(
             logger.debug("ASR segments sorted by start_sec (count=%d)", len(starts))
 
     for asr_seg in asr_segments:
-        # Находим доминирующего спикера для всего ASR-сегмента
-        speaker = find_dominant_speaker(asr_seg.start_sec, asr_seg.end_sec, speaker_segments)
-        asr_seg.speaker = speaker
-        results.append(asr_seg)
+        if split_on_speaker_change:
+            # Разбить сегмент по границам смены спикеров
+            split_segments = split_segment_by_speakers(asr_seg, speaker_segments)
+            results.extend(split_segments)
+        else:
+            # Находим доминирующего спикера для всего ASR-сегмента
+            speaker = find_dominant_speaker(asr_seg.start_sec, asr_seg.end_sec, speaker_segments)
+            asr_seg.speaker = speaker
+            results.append(asr_seg)
     
     # Сортировка результатов по времени начала для гарантии корректного порядка
     results.sort(key=lambda x: x.start_sec)
@@ -376,5 +527,7 @@ def assign_speakers_to_segments(
             )
         else:
             logger.debug("Diarized segments sorted by start_sec (count=%d)", len(starts))
+    
+    logger.info(f"Диаризация: {len(asr_segments)} ASR сегментов -> {len(results)} сегментов с спикерами")
 
     return results
