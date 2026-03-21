@@ -13,12 +13,21 @@ Pyannote.audio предоставляет state-of-the-art модели для �
 from __future__ import annotations
 
 import logging
+import torch
 from dataclasses import dataclass
 from pathlib import Path
 from typing import List
 
 from huggingface_hub import login
 from pyannote.audio import Pipeline
+
+# Исправление ошибки weights_only load failed в PyTorch 2.6+
+# Добавляем TorchVersion в безопасные глобальные объекты
+try:
+    from torch.torch_version import TorchVersion
+    torch.serialization.add_safe_globals([TorchVersion])
+except (ImportError, AttributeError):
+    pass
 
 logger = logging.getLogger(__name__)
 
