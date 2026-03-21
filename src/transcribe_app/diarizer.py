@@ -13,31 +13,66 @@ Pyannote.audio предоставляет state-of-the-art модели для �
 from __future__ import annotations
 
 import logging
-import torch
+import functools
+
+logger = logging.getLogger(__name__)
+
 from dataclasses import dataclass
 from pathlib import Path
 from typing import List
 
-from huggingface_hub import login
-from pyannote.audio import Pipeline
+# Проверка доступности зависимостей
+try:
+    import torch
+    import torch.nn
+except ImportError:
+    raise ImportError(
+        "torch не установлен. Установите: pip install torch"
+    )
 
-# Исправление ошибки weights_only load failed в PyTorch 2.6+
-# Добавляем необходимые классы pyannote в безопасные глобальные объекты
+# Allowlist для классов, используемых при загрузке моделей (PyTorch 2.6+)
 try:
     from torch.torch_version import TorchVersion
     torch.serialization.add_safe_globals([TorchVersion])
-except (ImportError, AttributeError):
-    pass
+except (ImportError, AttributeError) as e:
+    logger.warning(f"Не удалось добавить TorchVersion в safe_globals: {e}")
 
-# Добавляем классы pyannote.audio в безопасные глобальные объекты
 try:
-    from pyannote.audio.core.task import Specifications
+    from pyannote.audio.core.task import Specifications, Problem, Resolution
     from pyannote.audio.core.model import Model
-    torch.serialization.add_safe_globals([Specifications, Model])
-except (ImportError, AttributeError):
-    pass
+    torch.serialization.add_safe_globals([Specifications, Problem, Resolution, Model])
+except (ImportError, AttributeError) as e:
+    logger.warning(f"Не удалось добавить классы pyannote в safe_globals: {e}")
 
-logger = logging.getLogger(__name__)
+try:
+    from huggingface_hub import login
+except ImportError:
+    raise ImportError(
+        "huggingface_hub не установлен. Установите: pip install huggingface_hub"
+    )
+
+try:
+    from pyannote.audio import Pipeline
+except ImportError:
+    raise ImportError(
+        "pyannote.audio не установлен. Установите: pip install pyannote.audio"
+    )
+
+# Исправление ошибки weights_only load failed в PyTorch 2.6+
+# Переопределяем torch.load для использования weights_only=False по умолчанию
+# Это необходимо для загрузки моделей pyannote.audio, которые содержат
+# сериализованные объекты, не поддерживаемые в режиме weights_only
+# Сохраняем оригинальную функцию для возможного восстановления
+_original_torch_load = torch.load
+
+@functools.wraps(_original_torch_load)
+def _patched_torch_load(*args, **kwargs):
+    # Если weights_only не указан явно, используем False
+    if 'weights_only' not in kwargs:
+        kwargs['weights_only'] = False
+    return _original_torch_load(*args, **kwargs)
+
+torch.load = _patched_torch_load
 
 
 @dataclass
@@ -69,6 +104,7 @@ class PyannoteDiarizer:
         self,
         hf_token: str,
         max_speakers: int = 4,
+        device: str = "auto",
     ) -> None:
         """
         Инициализировать диаризер.
@@ -76,11 +112,20 @@ class PyannoteDiarizer:
         Args:
             hf_token: Токен доступа к Hugging Face
             max_speakers: Максимальное количество спикеров
+            device: Устройство вычислений (auto|mps|cpu)
         """
         self.hf_token = hf_token
         self.max_speakers = max_speakers
+        self.device = device
         self._pipeline = None
     
+    def _resolve_device(self) -> torch.device:
+        if self.device == "auto":
+            if torch.backends.mps.is_available():
+                return torch.device("mps")
+            return torch.device("cpu")
+        return torch.device(self.device)
+
     def _load_pipeline(self) -> Pipeline:
         """Загрузить пайплайн pyannote.audio."""
         if self._pipeline is None:
@@ -89,17 +134,22 @@ class PyannoteDiarizer:
             
             # Загрузка пайплайна
             logger.info("Загрузка пайплайна pyannote/speaker-diarization-3.1...")
+            logger.info("PyTorch torch.load patched: weights_only=False (default override)")
             self._pipeline = Pipeline.from_pretrained(
                 "pyannote/speaker-diarization-3.1",
                 use_auth_token=self.hf_token,
             )
+
+            # Перевод пайплайна на устройство (MPS/CPU)
+            try:
+                device = self._resolve_device()
+                self._pipeline.to(device)
+                logger.info(f"Pyannote pipeline device: {device}")
+            except Exception as exc:
+                logger.warning(f"Не удалось перенести pipeline на устройство: {exc}")
             
-            # Установка количества спикеров (опционально)
-            # Если max_speakers не указан, модель сама оценит количество
-            if self.max_speakers > 0:
-                self._pipeline.params_diarization.min_speakers = 1
-                self._pipeline.params_diarization.max_speakers = self.max_speakers
-            
+            # Установка количества спикеров выполняется при вызове pipeline
+            # (в pyannote.audio 3.x нет params_diarization)
             logger.info(f"Пайплайн загружен (max_speakers={self.max_speakers})")
         
         return self._pipeline
@@ -120,7 +170,14 @@ class PyannoteDiarizer:
         logger.info(f"Выполнение диаризации: {audio_path}")
         
         # Выполнение диаризации
-        diarization = pipeline(str(audio_path))
+        if self.max_speakers > 0:
+            diarization = pipeline(
+                str(audio_path),
+                min_speakers=1,
+                max_speakers=self.max_speakers,
+            )
+        else:
+            diarization = pipeline(str(audio_path))
         
         # Преобразование в список SpeakerSegment
         segments: List[SpeakerSegment] = []
@@ -140,6 +197,48 @@ class PyannoteDiarizer:
         logger.info(f"Распределение спикеров: {speaker_counts}")
         
         return segments
+
+
+def apply_diarization(
+    audio_path: str | Path,
+    hf_token: str,
+    max_speakers: int = 4,
+    gap_threshold: float = 0.4,
+    device: str = "auto",
+) -> List[SpeakerSegment]:
+    """
+    Выполнить полный пайплайн диаризации аудио.
+    
+    Удобная функция для выполнения диаризации без необходимости
+    создания экземпляра PyannoteDiarizer.
+    
+    Args:
+        audio_path: Путь к аудиофайлу (WAV)
+        hf_token: Токен доступа к Hugging Face
+        max_speakers: Максимальное количество спикеров
+        gap_threshold: Порог для объединения соседних сегментов (сек)
+        
+    Returns:
+        Список объединённых сегментов диаризации
+        
+    Raises:
+        ValueError: Если HF_TOKEN не установлен
+        ImportError: Если зависимости не установлены
+    """
+    if not hf_token:
+        raise ValueError("HF_TOKEN не установлен. Для диаризации необходимо установить переменную окружения HF_TOKEN")
+    
+    diarizer = PyannoteDiarizer(
+        hf_token=hf_token,
+        max_speakers=max_speakers,
+        device=device,
+    )
+    speaker_segments = diarizer.diarize(audio_path)
+    
+    # Объединение соседних сегментов одного спикера
+    merged_segments = merge_speaker_segments(speaker_segments, gap_threshold=gap_threshold)
+    
+    return merged_segments
 
 
 def merge_speaker_segments(
@@ -180,3 +279,102 @@ def merge_speaker_segments(
     
     logger.info(f"Объединение сегментов: {len(segments)} -> {len(merged)}")
     return merged
+
+
+def find_dominant_speaker(
+    start: float,
+    end: float,
+    speaker_segments: list,
+) -> str:
+    """
+    Найти доминирующего спикера для интервала.
+    
+    Вычисляет перекрытие между ASR сегментом и каждым
+    сегментом диаризации, возвращает спикера с максимальным
+    перекрытием.
+    
+    Args:
+        start: Начало интервала (сек)
+        end: Конец интервала (сек)
+        speaker_segments: Список сегментов диаризации
+        
+    Returns:
+        Идентификатор доминирующего спикера
+    """
+    speaker_overlap: dict[str, float] = {}
+    
+    for spk_seg in speaker_segments:
+        overlap_start = max(start, spk_seg.start_sec)
+        overlap_end = min(end, spk_seg.end_sec)
+        
+        if overlap_start < overlap_end:
+            overlap = overlap_end - overlap_start
+            speaker_overlap[spk_seg.speaker] = speaker_overlap.get(spk_seg.speaker, 0) + overlap
+    
+    if not speaker_overlap:
+        return "SPK?"
+    
+    return max(speaker_overlap.items(), key=lambda x: x[1])[0]
+
+
+def assign_speakers_to_segments(
+    asr_segments: list,
+    speaker_segments: list,
+) -> list:
+    """
+    Сопоставить спикеров с ASR сегментами по временным интервалам.
+    
+    Для каждого ASR сегмента находится доминирующий спикер
+    по максимальному перекрытию временных интервалов.
+    
+    Args:
+        asr_segments: Список ASR сегментов
+        speaker_segments: Список сегментов диаризации
+        
+    Returns:
+        Список ASR сегментов с назначенными спикерами
+    """
+    results: list = []
+
+    if logger.isEnabledFor(logging.DEBUG):
+        starts = [seg.start_sec for seg in asr_segments]
+        inversions = [
+            (idx - 1, idx, starts[idx - 1], starts[idx])
+            for idx in range(1, len(starts))
+            if starts[idx] < starts[idx - 1]
+        ]
+        if inversions:
+            logger.debug(
+                "ASR segments order issue: %d inversions detected (first=%s)",
+                len(inversions),
+                inversions[:5],
+            )
+        else:
+            logger.debug("ASR segments sorted by start_sec (count=%d)", len(starts))
+
+    for asr_seg in asr_segments:
+        # Находим доминирующего спикера для всего ASR-сегмента
+        speaker = find_dominant_speaker(asr_seg.start_sec, asr_seg.end_sec, speaker_segments)
+        asr_seg.speaker = speaker
+        results.append(asr_seg)
+    
+    # Сортировка результатов по времени начала для гарантии корректного порядка
+    results.sort(key=lambda x: x.start_sec)
+
+    if logger.isEnabledFor(logging.DEBUG):
+        starts = [seg.start_sec for seg in results]
+        inversions = [
+            (idx - 1, idx, starts[idx - 1], starts[idx])
+            for idx in range(1, len(starts))
+            if starts[idx] < starts[idx - 1]
+        ]
+        if inversions:
+            logger.debug(
+                "Diarized segments order issue: %d inversions detected (first=%s)",
+                len(inversions),
+                inversions[:5],
+            )
+        else:
+            logger.debug("Diarized segments sorted by start_sec (count=%d)", len(starts))
+
+    return results

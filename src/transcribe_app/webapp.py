@@ -16,7 +16,7 @@ from .assembler import assemble_segments
 from .chunker import chunk_wav
 from .config import AppConfig
 from .converter import convert_m4a_to_wav
-from .diarizer import PyannoteDiarizer, merge_speaker_segments
+from .diarizer import PyannoteDiarizer, merge_speaker_segments, apply_diarization, assign_speakers_to_segments
 from .transcriber import GigaAMTranscriber, Segment
 from .utils import ensure_dir
 
@@ -49,106 +49,47 @@ def _update_progress(job_id: str, processed: int, total: int) -> None:
     job["total"] = total
 
 
-def _find_dominant_speaker(
-    start: float,
-    end: float,
-    speaker_segments: list,
-) -> str:
-    """Найти доминирующего спикера для интервала."""
-    speaker_overlap: dict[str, float] = {}
-    
-    for spk_seg in speaker_segments:
-        overlap_start = max(start, spk_seg.start_sec)
-        overlap_end = min(end, spk_seg.end_sec)
-        
-        if overlap_start < overlap_end:
-            overlap = overlap_end - overlap_start
-            speaker_overlap[spk_seg.speaker] = speaker_overlap.get(spk_seg.speaker, 0) + overlap
-    
-    if not speaker_overlap:
-        return "SPK?"
-    
-    return max(speaker_overlap.items(), key=lambda x: x[1])[0]
+def _set_stage(job_id: str, stage: str, progress: int | None = None) -> None:
+    job = jobs.get(job_id)
+    if not job:
+        return
+    job["stage"] = stage
+    if progress is not None:
+        job["progress"] = min(100, max(0, progress))
 
 
-def _assign_speakers_to_segments(
-    asr_segments: list,
-    speaker_segments: list,
-) -> list:
-    """Сопоставить спикеров с ASR сегментами по временным интервалам."""
-    results: list = []
-    
-    for asr_seg in asr_segments:
-        asr_duration = asr_seg.end_sec - asr_seg.start_sec
-        
-        overlapping_speaker_segments = []
-        for spk_seg in speaker_segments:
-            overlap_start = max(asr_seg.start_sec, spk_seg.start_sec)
-            overlap_end = min(asr_seg.end_sec, spk_seg.end_sec)
-            if overlap_start < overlap_end:
-                overlap = overlap_end - overlap_start
-                overlapping_speaker_segments.append((spk_seg, overlap_start, overlap_end, overlap))
-        
-        if not overlapping_speaker_segments:
-            asr_seg.speaker = "SPK?"
-            results.append(asr_seg)
-            continue
-        
-        if len(set(s[0].speaker for s in overlapping_speaker_segments)) == 1:
-            asr_seg.speaker = overlapping_speaker_segments[0][0].speaker
-            results.append(asr_seg)
-            continue
-        
-        if asr_duration <= 10.0:
-            asr_seg.speaker = _find_dominant_speaker(asr_seg.start_sec, asr_seg.end_sec, speaker_segments)
-            results.append(asr_seg)
-            continue
-        
-        boundaries = set()
-        boundaries.add(asr_seg.start_sec)
-        boundaries.add(asr_seg.end_sec)
-        
-        for spk_seg, _, _, _ in overlapping_speaker_segments:
-            if asr_seg.start_sec < spk_seg.start_sec < asr_seg.end_sec:
-                boundaries.add(spk_seg.start_sec)
-            if asr_seg.start_sec < spk_seg.end_sec < asr_seg.end_sec:
-                boundaries.add(spk_seg.end_sec)
-        
-        sorted_boundaries = sorted(boundaries)
-        
-        for j in range(len(sorted_boundaries) - 1):
-            sub_start = sorted_boundaries[j]
-            sub_end = sorted_boundaries[j + 1]
-            sub_duration = sub_end - sub_start
-            
-            if sub_duration < 0.1:
-                continue
-            
-            sub_speaker = _find_dominant_speaker(sub_start, sub_end, speaker_segments)
-            
-            words = asr_seg.text.split()
-            total_duration = asr_seg.end_sec - asr_seg.start_sec
-            words_per_second = len(words) / total_duration if total_duration > 0 else 0
-            
-            start_word_idx = int((sub_start - asr_seg.start_sec) * words_per_second)
-            end_word_idx = int((sub_end - asr_seg.start_sec) * words_per_second)
-            
-            start_word_idx = max(0, min(start_word_idx, len(words)))
-            end_word_idx = max(start_word_idx, min(end_word_idx, len(words)))
-            
-            sub_text = " ".join(words[start_word_idx:end_word_idx])
-            
-            if not sub_text.strip():
-                continue
-            
-            results.append(Segment(
-                start_sec=round(sub_start, 3),
-                end_sec=round(sub_end, 3),
-                text=sub_text,
-                speaker=sub_speaker,
-            ))
-    
-    return results
+def _init_timing(job: Dict[str, Any]) -> None:
+    job["started_at"] = datetime.utcnow().isoformat()
+    job["stage_started_at"] = datetime.utcnow().timestamp()
+    job["eta_seconds"] = None
+
+
+def _update_eta(job_id: str) -> None:
+    job = jobs.get(job_id)
+    if not job:
+        return
+    if job.get("stage") != "asr":
+        job["eta_seconds"] = None
+        return
+    total = job.get("total")
+    processed = job.get("processed")
+    if not total or not processed:
+        job["eta_seconds"] = None
+        return
+    stage_started_at = job.get("stage_started_at")
+    if not stage_started_at:
+        job["eta_seconds"] = None
+        return
+    elapsed = datetime.utcnow().timestamp() - stage_started_at
+    if elapsed <= 0:
+        job["eta_seconds"] = None
+        return
+    rate = processed / elapsed
+    if rate <= 0:
+        job["eta_seconds"] = None
+        return
+    remaining = max(total - processed, 0)
+    job["eta_seconds"] = int(round(remaining / rate))
 
 
 def _run_transcription(
@@ -165,6 +106,8 @@ def _run_transcription(
 ) -> None:
     job = jobs[job_id]
     job["status"] = "running"
+    _init_timing(job)
+    _set_stage(job_id, "prepare", progress=0)
     config = None
     try:
         import os
@@ -187,38 +130,52 @@ def _run_transcription(
         chunks_dir = config.work_dir / "chunks"
         chunks = list(chunk_wav(wav_path, chunks_dir, config.chunk_minutes))
 
+        _set_stage(job_id, "asr", progress=0)
+        job["stage_started_at"] = datetime.utcnow().timestamp()
+
         # ASR: всегда GigaAMTranscriber (transformers)
         transcriber = GigaAMTranscriber(model_id=config.model_id, device=config.device)
         segments = transcriber.transcribe_chunks(
             chunks,
-            progress_cb=lambda processed, total: _update_progress(job_id, processed, total),
+            progress_cb=lambda processed, total: (
+                _update_progress(job_id, processed, total),
+                _update_eta(job_id),
+            ),
         )
+
+        if not segments:
+            raise ValueError("ASR вернул пустой результат: нет сегментов")
 
         # Диаризация: pyannote.audio
         if config.diarization_enabled:
+            _set_stage(job_id, "diarization", progress=90)
             hf_token = os.environ.get("HF_TOKEN")
             if not hf_token:
                 logger.error("HF_TOKEN не установлен. Для диаризации необходимо установить переменную окружения HF_TOKEN")
                 raise ValueError("HF_TOKEN не установлен")
             
-            diarizer = PyannoteDiarizer(
+            # Выполнение полного пайплайна диаризации
+            speaker_segments = apply_diarization(
+                audio_path=wav_path,
                 hf_token=hf_token,
                 max_speakers=config.diarization_max_speakers,
+                gap_threshold=0.4,
+                device=config.device,
             )
-            speaker_segments = diarizer.diarize(wav_path)
             
-            # Объединение соседних сегментов одного спикера
-            speaker_segments = merge_speaker_segments(speaker_segments, gap_threshold=0.4)
-            
-            segments = _assign_speakers_to_segments(segments, speaker_segments)
+            segments = assign_speakers_to_segments(segments, speaker_segments)
 
+        _set_stage(job_id, "assemble", progress=98)
         assemble_segments(segments, output_path)
 
         job["status"] = "done"
+        job["stage"] = "done"
+        job["eta_seconds"] = 0
         job["progress"] = 100
         job["result_url"] = f"/outputs/results/{output_path.name}"
     except Exception as exc:  # pragma: no cover - runtime handling
         job["status"] = "error"
+        job["stage"] = "error"
         job["error"] = str(exc)
     finally:
         # Очистка временных файлов после завершения (успешного или нет)
@@ -473,13 +430,17 @@ def index() -> HTMLResponse:
                 return;
               }
 
-              const progress = Number.isFinite(statusData.progress) ? statusData.progress : 0;
-              const processed = statusData.processed ?? 0;
-              const total = statusData.total ?? '...';
-              progressBar.style.width = `${progress}%`;
-              statusBox.textContent = `Статус: ${statusData.status}. Прогресс: ${progress}% (${processed}/${total})`;
-              setTimeout(poll, 2000);
-            };
+            const progress = Number.isFinite(statusData.progress) ? statusData.progress : 0;
+            const processed = statusData.processed ?? 0;
+            const total = statusData.total ?? '...';
+            const stage = statusData.stage || statusData.status;
+            const eta = Number.isFinite(statusData.eta_seconds) && statusData.eta_seconds !== null
+              ? `, ETA ${statusData.eta_seconds} сек`
+              : '';
+            progressBar.style.width = `${progress}%`;
+            statusBox.textContent = `Этап: ${stage}. Прогресс: ${progress}% (${processed}/${total})${eta}`;
+            setTimeout(poll, 2000);
+};
 
             setTimeout(poll, 1000);
           });
@@ -517,11 +478,15 @@ async def upload(
 
     jobs[job_id] = {
         "status": "queued",
+        "stage": "queued",
         "result_url": None,
         "error": None,
         "progress": 0,
         "processed": 0,
         "total": None,
+        "eta_seconds": None,
+        "started_at": None,
+        "stage_started_at": None,
     }
 
     with input_path.open("wb") as f:

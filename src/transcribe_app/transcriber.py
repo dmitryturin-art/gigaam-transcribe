@@ -332,25 +332,72 @@ class GigaAMTranscriber:
         if output is None:
             return segments
 
+        def _pick_text(item: dict) -> str:
+            return (
+                item.get("text")
+                or item.get("transcription")
+                or item.get("utterance")
+                or item.get("content")
+                or ""
+            )
+
+        def _pick_time(item: dict) -> tuple[float, float]:
+            # Проверяем поле 'boundaries' (используется GigaAM)
+            if "boundaries" in item:
+                boundaries = item["boundaries"]
+                if isinstance(boundaries, (tuple, list)) and len(boundaries) >= 2:
+                    return float(boundaries[0]), float(boundaries[1])
+            
+            # Проверяем стандартные поля
+            start = item.get("start")
+            if start is None:
+                start = item.get("start_time", 0.0)
+            end = item.get("end")
+            if end is None:
+                end = item.get("end_time", start if start is not None else 0.0)
+            return float(start or 0.0), float(end or start or 0.0)
+
+        def _normalize_time(start: float, end: float) -> tuple[float, float]:
+            if end <= start:
+                return 0.0, max(chunk.end_sec - chunk.start_sec, 0.0)
+            return start, end
+
+        def _append_from_items(items: list) -> None:
+            for item in items:
+                if isinstance(item, dict):
+                    start, end = _pick_time(item)
+                    start, end = _normalize_time(start, end)
+                    text = _pick_text(item)
+                    self._append_segment(segments, start, end, text, chunk)
+                elif isinstance(item, str):
+                    self._append_segment(segments, 0.0, max(chunk.end_sec - chunk.start_sec, 0.0), item, chunk)
+
         if isinstance(output, str):
             self._append_segment(segments, 0.0, chunk.end_sec - chunk.start_sec, output, chunk)
             return segments
 
         if isinstance(output, dict):
             if "segments" in output:
-                for item in output["segments"]:
-                    start = item.get("start", 0.0)
-                    end = item.get("end", start)
-                    text = item.get("text", "")
-                    self._append_segment(segments, start, end, text, chunk)
+                _append_from_items(output["segments"])
                 return segments
             if "chunks" in output:
                 for item in output["chunks"]:
-                    timestamp = item.get("timestamp") or (0.0, 0.0)
-                    start = timestamp[0] if len(timestamp) > 0 else 0.0
-                    end = timestamp[1] if len(timestamp) > 1 else start
-                    text = item.get("text", "")
-                    self._append_segment(segments, start, end, text, chunk)
+                    if isinstance(item, dict) and "timestamp" in item:
+                        timestamp = item.get("timestamp") or (0.0, 0.0)
+                        start = timestamp[0] if len(timestamp) > 0 else 0.0
+                        end = timestamp[1] if len(timestamp) > 1 else start
+                        text = _pick_text(item)
+                        self._append_segment(segments, start, end, text, chunk)
+                    else:
+                        start, end = _pick_time(item) if isinstance(item, dict) else (0.0, 0.0)
+                        text = _pick_text(item) if isinstance(item, dict) else ""
+                        self._append_segment(segments, start, end, text, chunk)
+                return segments
+            if "results" in output and isinstance(output["results"], list):
+                _append_from_items(output["results"])
+                return segments
+            if "result" in output and isinstance(output["result"], list):
+                _append_from_items(output["result"])
                 return segments
             if "text" in output:
                 text = output.get("text", "")
@@ -358,14 +405,7 @@ class GigaAMTranscriber:
                 return segments
 
         if isinstance(output, list):
-            for item in output:
-                if isinstance(item, dict):
-                    start = item.get("start", 0.0)
-                    end = item.get("end", start)
-                    text = item.get("text", "")
-                    self._append_segment(segments, start, end, text, chunk)
-                elif isinstance(item, str):
-                    self._append_segment(segments, 0.0, chunk.end_sec - chunk.start_sec, item, chunk)
+            _append_from_items(output)
             return segments
 
         return segments
@@ -389,6 +429,25 @@ class GigaAMTranscriber:
             processed += 1
             if progress_cb is not None:
                 progress_cb(processed, total)
+
+        # Сортировка сегментов по времени начала для гарантии корректного порядка
+        segments.sort(key=lambda x: x.start_sec)
+
+        if logger.isEnabledFor(logging.DEBUG):
+            starts = [seg.start_sec for seg in segments]
+            inversions = [
+                (idx - 1, idx, starts[idx - 1], starts[idx])
+                for idx in range(1, len(starts))
+                if starts[idx] < starts[idx - 1]
+            ]
+            if inversions:
+                logger.debug(
+                    "ASR output order issue: %d inversions detected (first=%s)",
+                    len(inversions),
+                    inversions[:5],
+                )
+            else:
+                logger.debug("ASR output sorted by start_sec (count=%d)", len(starts))
 
         return segments
 
