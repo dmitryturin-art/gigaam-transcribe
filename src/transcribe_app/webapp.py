@@ -16,7 +16,8 @@ from .assembler import assemble_segments
 from .chunker import chunk_wav
 from .config import AppConfig
 from .converter import convert_m4a_to_wav
-from .transcriber import GigaAMTranscriber, assign_speakers_to_segments
+from .diarizer import PyannoteDiarizer, merge_speaker_segments
+from .transcriber import GigaAMTranscriber, Segment
 from .utils import ensure_dir
 
 logger = logging.getLogger(__name__)
@@ -48,6 +49,108 @@ def _update_progress(job_id: str, processed: int, total: int) -> None:
     job["total"] = total
 
 
+def _find_dominant_speaker(
+    start: float,
+    end: float,
+    speaker_segments: list,
+) -> str:
+    """Найти доминирующего спикера для интервала."""
+    speaker_overlap: dict[str, float] = {}
+    
+    for spk_seg in speaker_segments:
+        overlap_start = max(start, spk_seg.start_sec)
+        overlap_end = min(end, spk_seg.end_sec)
+        
+        if overlap_start < overlap_end:
+            overlap = overlap_end - overlap_start
+            speaker_overlap[spk_seg.speaker] = speaker_overlap.get(spk_seg.speaker, 0) + overlap
+    
+    if not speaker_overlap:
+        return "SPK?"
+    
+    return max(speaker_overlap.items(), key=lambda x: x[1])[0]
+
+
+def _assign_speakers_to_segments(
+    asr_segments: list,
+    speaker_segments: list,
+) -> list:
+    """Сопоставить спикеров с ASR сегментами по временным интервалам."""
+    results: list = []
+    
+    for asr_seg in asr_segments:
+        asr_duration = asr_seg.end_sec - asr_seg.start_sec
+        
+        overlapping_speaker_segments = []
+        for spk_seg in speaker_segments:
+            overlap_start = max(asr_seg.start_sec, spk_seg.start_sec)
+            overlap_end = min(asr_seg.end_sec, spk_seg.end_sec)
+            if overlap_start < overlap_end:
+                overlap = overlap_end - overlap_start
+                overlapping_speaker_segments.append((spk_seg, overlap_start, overlap_end, overlap))
+        
+        if not overlapping_speaker_segments:
+            asr_seg.speaker = "SPK?"
+            results.append(asr_seg)
+            continue
+        
+        if len(set(s[0].speaker for s in overlapping_speaker_segments)) == 1:
+            asr_seg.speaker = overlapping_speaker_segments[0][0].speaker
+            results.append(asr_seg)
+            continue
+        
+        if asr_duration <= 10.0:
+            asr_seg.speaker = _find_dominant_speaker(asr_seg.start_sec, asr_seg.end_sec, speaker_segments)
+            results.append(asr_seg)
+            continue
+        
+        boundaries = set()
+        boundaries.add(asr_seg.start_sec)
+        boundaries.add(asr_seg.end_sec)
+        
+        for spk_seg, _, _, _ in overlapping_speaker_segments:
+            if asr_seg.start_sec < spk_seg.start_sec < asr_seg.end_sec:
+                boundaries.add(spk_seg.start_sec)
+            if asr_seg.start_sec < spk_seg.end_sec < asr_seg.end_sec:
+                boundaries.add(spk_seg.end_sec)
+        
+        sorted_boundaries = sorted(boundaries)
+        
+        for j in range(len(sorted_boundaries) - 1):
+            sub_start = sorted_boundaries[j]
+            sub_end = sorted_boundaries[j + 1]
+            sub_duration = sub_end - sub_start
+            
+            if sub_duration < 0.1:
+                continue
+            
+            sub_speaker = _find_dominant_speaker(sub_start, sub_end, speaker_segments)
+            
+            words = asr_seg.text.split()
+            total_duration = asr_seg.end_sec - asr_seg.start_sec
+            words_per_second = len(words) / total_duration if total_duration > 0 else 0
+            
+            start_word_idx = int((sub_start - asr_seg.start_sec) * words_per_second)
+            end_word_idx = int((sub_end - asr_seg.start_sec) * words_per_second)
+            
+            start_word_idx = max(0, min(start_word_idx, len(words)))
+            end_word_idx = max(start_word_idx, min(end_word_idx, len(words)))
+            
+            sub_text = " ".join(words[start_word_idx:end_word_idx])
+            
+            if not sub_text.strip():
+                continue
+            
+            results.append(Segment(
+                start_sec=round(sub_start, 3),
+                end_sec=round(sub_end, 3),
+                text=sub_text,
+                speaker=sub_speaker,
+            ))
+    
+    return results
+
+
 def _run_transcription(
     job_id: str,
     input_path: Path,
@@ -64,8 +167,8 @@ def _run_transcription(
     job["status"] = "running"
     config = None
     try:
-        from .sherpa_diarizer import SpeakerDiarizer, merge_speaker_segments
-
+        import os
+        
         config = AppConfig(
             model_id=model_id,
             device=device,
@@ -91,20 +194,23 @@ def _run_transcription(
             progress_cb=lambda processed, total: _update_progress(job_id, processed, total),
         )
 
-        # Диаризация: Silero VAD + Speaker Embedding + AgglomerativeClustering
+        # Диаризация: pyannote.audio
         if config.diarization_enabled:
-            diarizer = SpeakerDiarizer(
+            hf_token = os.environ.get("HF_TOKEN")
+            if not hf_token:
+                logger.error("HF_TOKEN не установлен. Для диаризации необходимо установить переменную окружения HF_TOKEN")
+                raise ValueError("HF_TOKEN не установлен")
+            
+            diarizer = PyannoteDiarizer(
+                hf_token=hf_token,
                 max_speakers=config.diarization_max_speakers,
-                min_speaker_duration=1.0,
-                vad_threshold=0.5,
-                max_segment_duration_sec=7.0,
             )
             speaker_segments = diarizer.diarize(wav_path)
             
             # Объединение соседних сегментов одного спикера
             speaker_segments = merge_speaker_segments(speaker_segments, gap_threshold=0.4)
             
-            segments = assign_speakers_to_segments(segments, speaker_segments)
+            segments = _assign_speakers_to_segments(segments, speaker_segments)
 
         assemble_segments(segments, output_path)
 
@@ -307,7 +413,7 @@ def index() -> HTMLResponse:
               <div class="row">
                 <label style="display: flex; flex-direction: row; align-items: center; gap: 8px;">
                   <input type="checkbox" name="diarize" value="1" />
-                  <span>Диаризация спикеров (Silero VAD + Speaker Embedding)</span>
+                  <span>Диаризация спикеров (pyannote.audio)</span>
                 </label>
                 <label>
                   Макс. спикеров
@@ -316,7 +422,7 @@ def index() -> HTMLResponse:
               </div>
               <div class="actions">
                 <button type="submit">Загрузить и транскрибировать</button>
-                <span class="hint">Результат будет сохранён в TXT с датой/временем. Диаризация использует Silero VAD + Speaker Embedding + Clustering.</span>
+                <span class="hint">Результат будет сохранён в TXT с датой/временем. Диаризация использует pyannote.audio (требуется HF_TOKEN).</span>
               </div>
             </form>
             <div id="status" class="status" hidden></div>
@@ -397,7 +503,7 @@ async def upload(
     """
     Загрузка файла и запуск транскрипции.
     
-    При включенной диаризации используется Silero VAD + Speaker Embedding + Clustering.
+    При включенной диаризации используется pyannote.audio (требуется HF_TOKEN).
     """
     job_id = uuid.uuid4().hex
     filename = file.filename or "input.m4a"
@@ -425,7 +531,7 @@ async def upload(
                 break
             f.write(chunk)
 
-    # Диаризация включает Silero VAD + Speaker Embedding + Clustering
+    # Диаризация использует pyannote.audio
     enable_diarization = diarize == "1"
     
     background_tasks.add_task(
