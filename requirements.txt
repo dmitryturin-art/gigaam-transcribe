@@ -8,15 +8,8 @@ transformers>=4.40.0
 accelerate>=0.30.0
 hydra-core
 omegaconf
-pyannote.audio
 sentencepiece
 fastapi==0.115.0
 uvicorn==0.30.6
 python-dotenv
-
-# Диаризация: pyannote.audio (строки 11-12)
-# pyannote.audio уже установлен выше (строка 11)
-
-# Sherpa-ONNX для опциональной ASR
-sherpa-onnx @ git+https://github.com/k2-fsa/sherpa-onnx.git
 huggingface_hub>=0.20.0

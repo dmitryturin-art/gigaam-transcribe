@@ -16,7 +16,6 @@ from .assembler import assemble_segments
 from .chunker import chunk_wav
 from .config import AppConfig
 from .converter import convert_m4a_to_wav
-from .diarizer import PyannoteDiarizer, merge_speaker_segments, apply_diarization, assign_speakers_to_segments
 from .transcriber import GigaAMTranscriber, Segment
 from .utils import ensure_dir
 
@@ -100,9 +99,6 @@ def _run_transcription(
     model_id: str,
     device: str,
     keep_wav: bool,
-    use_sherpa: bool = False,
-    diarize: bool = False,
-    max_speakers: int = 4,
 ) -> None:
     job = jobs[job_id]
     job["status"] = "running"
@@ -118,9 +114,6 @@ def _run_transcription(
             chunk_minutes=chunk_min,
             keep_wav=keep_wav,
             work_dir=WORK_DIR / job_id,
-            use_sherpa=False,
-            diarization_enabled=diarize,
-            diarization_max_speakers=max_speakers,
         )
         ensure_dir(config.work_dir)
 
@@ -145,25 +138,6 @@ def _run_transcription(
 
         if not segments:
             raise ValueError("ASR вернул пустой результат: нет сегментов")
-
-        # Диаризация: pyannote.audio
-        if config.diarization_enabled:
-            _set_stage(job_id, "diarization", progress=90)
-            hf_token = os.environ.get("HF_TOKEN")
-            if not hf_token:
-                logger.error("HF_TOKEN не установлен. Для диаризации необходимо установить переменную окружения HF_TOKEN")
-                raise ValueError("HF_TOKEN не установлен")
-            
-            # Выполнение полного пайплайна диаризации
-            speaker_segments = apply_diarization(
-                audio_path=wav_path,
-                hf_token=hf_token,
-                max_speakers=config.diarization_max_speakers,
-                gap_threshold=0.4,
-                device=config.device,
-            )
-            
-            segments = assign_speakers_to_segments(segments, speaker_segments)
 
         _set_stage(job_id, "assemble", progress=98)
         assemble_segments(segments, output_path)
@@ -367,19 +341,9 @@ def index() -> HTMLResponse:
                   <input type="text" name="device" value="auto" />
                 </label>
               </div>
-              <div class="row">
-                <label style="display: flex; flex-direction: row; align-items: center; gap: 8px;">
-                  <input type="checkbox" name="diarize" value="1" />
-                  <span>Диаризация спикеров (pyannote.audio)</span>
-                </label>
-                <label>
-                  Макс. спикеров
-                  <input type="number" name="max_speakers" value="4" min="1" max="10" />
-                </label>
-              </div>
               <div class="actions">
                 <button type="submit">Загрузить и транскрибировать</button>
-                <span class="hint">Результат будет сохранён в TXT с датой/временем. Диаризация использует pyannote.audio (требуется HF_TOKEN).</span>
+                <span class="hint">Результат будет сохранён в TXT с датой/временем.</span>
               </div>
             </form>
             <div id="status" class="status" hidden></div>
@@ -458,13 +422,9 @@ async def upload(
     chunk_min: int = Form(15),
     model_id: str = Form("ai-sage/GigaAM-v3"),
     device: str = Form("auto"),
-    diarize: str = Form("0"),
-    max_speakers: int = Form(4),
 ) -> JSONResponse:
     """
     Загрузка файла и запуск транскрипции.
-    
-    При включенной диаризации используется pyannote.audio (требуется HF_TOKEN).
     """
     job_id = uuid.uuid4().hex
     filename = file.filename or "input.m4a"
@@ -496,9 +456,6 @@ async def upload(
                 break
             f.write(chunk)
 
-    # Диаризация использует pyannote.audio
-    enable_diarization = diarize == "1"
-    
     background_tasks.add_task(
         _run_transcription,
         job_id,
@@ -508,9 +465,6 @@ async def upload(
         model_id,
         device,
         False,
-        False,  # use_sherpa (ASR остаётся transformers)
-        enable_diarization,
-        max_speakers,
     )
 
     return JSONResponse({"job_id": job_id})
