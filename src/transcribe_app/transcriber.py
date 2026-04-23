@@ -4,7 +4,7 @@ import logging
 from dataclasses import dataclass
 from importlib import metadata
 from pathlib import Path
-from typing import Callable, Iterable, List
+from typing import Callable, Iterable, List, Optional
 
 import soundfile as sf
 import torch
@@ -24,7 +24,7 @@ class Segment:
     start_sec: float
     end_sec: float
     text: str
-    speaker: str | None = None
+    speaker: Optional[str] = None
 
 
 class _FallbackProcessor:
@@ -50,7 +50,7 @@ class GigaAMTranscriber:
         self._model = None
         self._processor = None
         self._tokenizer = None
-        self._torch_device: torch.device | None = None
+        self._torch_device: Optional[torch.device] = None
 
     def _resolve_device(self) -> torch.device:
         if self.device == "auto":
@@ -59,7 +59,7 @@ class GigaAMTranscriber:
             return torch.device("cpu")
         return torch.device(self.device)
 
-    def _load_processor(self) -> object | None:
+    def _load_processor(self) -> Optional[object]:
         processor = None
 
         try:
@@ -123,6 +123,7 @@ class GigaAMTranscriber:
     def _load_model(self) -> None:
         if self._model is not None:
             return
+
         self._torch_device = self._resolve_device()
         logger.info(
             "Loading model_id=%s device=%s transformers=%s torch=%s torchaudio=%s",
@@ -132,19 +133,21 @@ class GigaAMTranscriber:
             torch.__version__,
             torchaudio.__version__,
         )
-        for pkg in ("sentencepiece", "tokenizers"):
-            try:
-                version = metadata.version(pkg)
-            except metadata.PackageNotFoundError:
-                version = "not-installed"
-            logger.info("Dependency %s=%s", pkg, version)
 
-        for filename in ("processing_gigaam.py", "preprocessor_config.json"):
-            try:
-                cached_path = cached_file(self.model_id, filename)
-                logger.info("Model file %s cached at %s", filename, cached_path)
-            except Exception as exc:
-                logger.warning("Model file %s not found in cache: %s", filename, exc)
+        if logger.isEnabledFor(logging.DEBUG):
+            for pkg in ("sentencepiece", "tokenizers"):
+                try:
+                    version = metadata.version(pkg)
+                except metadata.PackageNotFoundError:
+                    version = "not-installed"
+                logger.debug("Dependency %s=%s", pkg, version)
+
+            for filename in ("processing_gigaam.py", "preprocessor_config.json"):
+                try:
+                    cached_path = cached_file(self.model_id, filename)
+                    logger.debug("Model file %s cached at %s", filename, cached_path)
+                except Exception as exc:
+                    logger.debug("Model file %s not found in cache: %s", filename, exc)
 
         self._model = AutoModel.from_pretrained(
             self.model_id,
@@ -152,6 +155,7 @@ class GigaAMTranscriber:
         )
         self._model.to(self._torch_device)
         self._model.eval()
+
         self._processor = self._load_processor()
         if self._processor is None and not hasattr(self._model, "transcribe"):
             raise RuntimeError(
@@ -241,29 +245,39 @@ class GigaAMTranscriber:
 
         audio_numpy = audio.cpu().numpy()
 
-        def _try_attempts(attempts: Iterable[tuple[str, callable]], method_name: str) -> tuple[bool, object, str | None]:
-            last_error: str | None = None
+        def _try_attempts(
+            attempts: Iterable[tuple[str, callable]],
+            method_name: str,
+        ) -> tuple[bool, object, Optional[BaseException]]:
+            last_exc: Optional[BaseException] = None
             for label, attempt in attempts:
                 try:
                     return True, attempt(), None
                 except TypeError as exc:
-                    logger.warning("Model %s attempt failed (%s): %s", method_name, label, exc)
-                    last_error = str(exc)
+                    # Most common failure mode: wrong signature.
+                    logger.debug("Model %s attempt failed (%s): %s", method_name, label, exc)
+                    last_exc = exc
                 except Exception as exc:
                     logger.warning("Model %s attempt failed (%s): %s", method_name, label, exc)
-                    last_error = str(exc)
-            return False, None, last_error
+                    last_exc = exc
+            return False, None, last_exc
 
-        last_error: str | None = None
+        last_exc: Optional[BaseException] = None
 
         if hasattr(self._model, "transcribe_longform"):
-            success, output, last_error = _try_attempts(
+            success, output, last_exc = _try_attempts(
                 (
                     ("path", lambda: self._model.transcribe_longform(str(path))),
                     ("numpy", lambda: self._model.transcribe_longform(audio_numpy)),
                     ("torch", lambda: self._model.transcribe_longform(audio)),
-                    ("numpy+sampling_rate", lambda: self._model.transcribe_longform(audio_numpy, sampling_rate=sample_rate)),
-                    ("torch+sampling_rate", lambda: self._model.transcribe_longform(audio, sampling_rate=sample_rate)),
+                    (
+                        "numpy+sampling_rate",
+                        lambda: self._model.transcribe_longform(audio_numpy, sampling_rate=sample_rate),
+                    ),
+                    (
+                        "torch+sampling_rate",
+                        lambda: self._model.transcribe_longform(audio, sampling_rate=sample_rate),
+                    ),
                 ),
                 "transcribe_longform",
             )
@@ -273,7 +287,7 @@ class GigaAMTranscriber:
             logger.info("transcribe_longform failed; falling back to manual short-chunk transcription")
 
         if hasattr(self._model, "transcribe"):
-            success, output, last_error = _try_attempts(
+            success, output, last_exc = _try_attempts(
                 (
                     ("path", lambda: self._model.transcribe(str(path))),
                     ("numpy", lambda: self._model.transcribe(audio_numpy)),
@@ -296,11 +310,15 @@ class GigaAMTranscriber:
                     try:
                         sub_path.unlink(missing_ok=True)
                     except OSError:
-                        pass
+                        logger.warning("Failed to delete subchunk: %s", sub_path, exc_info=True)
                 if manual_segments:
                     return manual_segments
             except Exception as exc:
-                last_error = str(exc)
+                last_exc = exc
+
+        last_error = None
+        if last_exc is not None:
+            last_error = f"{type(last_exc).__name__}: {last_exc}"
 
         raise RuntimeError(
             "Не удалось вызвать transcribe_longform() или transcribe() для модели. "
@@ -342,13 +360,12 @@ class GigaAMTranscriber:
             )
 
         def _pick_time(item: dict) -> tuple[float, float]:
-            # Проверяем поле 'boundaries' (используется GigaAM)
+            # GigaAM may expose "boundaries".
             if "boundaries" in item:
                 boundaries = item["boundaries"]
                 if isinstance(boundaries, (tuple, list)) and len(boundaries) >= 2:
                     return float(boundaries[0]), float(boundaries[1])
-            
-            # Проверяем стандартные поля
+
             start = item.get("start")
             if start is None:
                 start = item.get("start_time", 0.0)
@@ -370,7 +387,13 @@ class GigaAMTranscriber:
                     text = _pick_text(item)
                     self._append_segment(segments, start, end, text, chunk)
                 elif isinstance(item, str):
-                    self._append_segment(segments, 0.0, max(chunk.end_sec - chunk.start_sec, 0.0), item, chunk)
+                    self._append_segment(
+                        segments,
+                        0.0,
+                        max(chunk.end_sec - chunk.start_sec, 0.0),
+                        item,
+                        chunk,
+                    )
 
         if isinstance(output, str):
             self._append_segment(segments, 0.0, chunk.end_sec - chunk.start_sec, output, chunk)
@@ -413,11 +436,12 @@ class GigaAMTranscriber:
     def transcribe_chunks(
         self,
         chunks: Iterable[ChunkInfo],
-        progress_cb: Callable[[int, int], None] | None = None,
+        progress_cb: Optional[Callable[[int, int], None]] = None,
     ) -> List[Segment]:
         self._load_model()
         segments: List[Segment] = []
 
+        # Preserve existing progress_cb contract (processed/total).
         chunk_list = list(chunks)
         total = len(chunk_list)
         processed = 0
@@ -430,7 +454,7 @@ class GigaAMTranscriber:
             if progress_cb is not None:
                 progress_cb(processed, total)
 
-        # Сортировка сегментов по времени начала для гарантии корректного порядка
+        # Keep sorting here to preserve prior behavior.
         segments.sort(key=lambda x: x.start_sec)
 
         if logger.isEnabledFor(logging.DEBUG):
@@ -450,5 +474,3 @@ class GigaAMTranscriber:
                 logger.debug("ASR output sorted by start_sec (count=%d)", len(starts))
 
         return segments
-
-

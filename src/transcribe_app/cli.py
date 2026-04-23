@@ -1,18 +1,13 @@
 from __future__ import annotations
 
 import logging
-import os
 from pathlib import Path
 from typing import Optional
 
 import typer
 
-from .assembler import assemble_segments
-from .chunker import chunk_wav
 from .config import AppConfig
-from .converter import convert_m4a_to_wav
-from .transcriber import GigaAMTranscriber
-from .transcriber import Segment
+from .pipeline import run_transcription
 from .utils import ensure_dir
 
 logger = logging.getLogger(__name__)
@@ -48,24 +43,14 @@ def transcribe(
         config.work_dir = output.parent / "_work"
 
     ensure_dir(config.work_dir)
-
-    wav_path = config.work_dir / "input.wav"
-    convert_m4a_to_wav(input, wav_path, config)
-
-    chunks_dir = config.work_dir / "chunks"
-    chunks = list(chunk_wav(wav_path, chunks_dir, config.chunk_minutes))
-
-    # ASR: всегда GigaAMTranscriber (transformers)
-    transcriber = GigaAMTranscriber(model_id=config.model_id, device=config.device)
-    segments = transcriber.transcribe_chunks(chunks)
-
-    assemble_segments(segments, output)
-
-    if not config.keep_wav:
-        try:
-            wav_path.unlink(missing_ok=True)
-        except OSError:
-            pass
+    run_transcription(
+        input_path=input,
+        output_path=output,
+        config=config,
+        progress_cb=None,
+        stage_cb=None,
+        remove_input=False,
+    )
 
 
 if __name__ == "__main__":

@@ -6,17 +6,13 @@ import shutil
 import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from fastapi import BackgroundTasks, FastAPI, File, Form, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from .assembler import assemble_segments
-from .chunker import chunk_wav
 from .config import AppConfig
-from .converter import convert_m4a_to_wav
-from .transcriber import GigaAMTranscriber, Segment
 from .utils import ensure_dir
 
 logger = logging.getLogger(__name__)
@@ -48,7 +44,7 @@ def _update_progress(job_id: str, processed: int, total: int) -> None:
     job["total"] = total
 
 
-def _set_stage(job_id: str, stage: str, progress: int | None = None) -> None:
+def _set_stage(job_id: str, stage: str, progress: Optional[int] = None) -> None:
     job = jobs.get(job_id)
     if not job:
         return
@@ -106,8 +102,6 @@ def _run_transcription(
     _set_stage(job_id, "prepare", progress=0)
     config = None
     try:
-        import os
-        
         config = AppConfig(
             model_id=model_id,
             device=device,
@@ -116,31 +110,25 @@ def _run_transcription(
             work_dir=WORK_DIR / job_id,
         )
         ensure_dir(config.work_dir)
+        from .pipeline import run_transcription
 
-        wav_path = config.work_dir / "input.wav"
-        convert_m4a_to_wav(input_path, wav_path, config)
+        def stage_cb(stage: str, progress: Optional[int] = None) -> None:
+            _set_stage(job_id, stage, progress=progress)
+            if stage == "asr":
+                job["stage_started_at"] = datetime.utcnow().timestamp()
 
-        chunks_dir = config.work_dir / "chunks"
-        chunks = list(chunk_wav(wav_path, chunks_dir, config.chunk_minutes))
-
-        _set_stage(job_id, "asr", progress=0)
-        job["stage_started_at"] = datetime.utcnow().timestamp()
-
-        # ASR: всегда GigaAMTranscriber (transformers)
-        transcriber = GigaAMTranscriber(model_id=config.model_id, device=config.device)
-        segments = transcriber.transcribe_chunks(
-            chunks,
+        run_transcription(
+            input_path=input_path,
+            output_path=output_path,
+            config=config,
             progress_cb=lambda processed, total: (
                 _update_progress(job_id, processed, total),
                 _update_eta(job_id),
             ),
+            stage_cb=stage_cb,
+            remove_input=True,
         )
 
-        if not segments:
-            raise ValueError("ASR вернул пустой результат: нет сегментов")
-
-        _set_stage(job_id, "assemble", progress=98)
-        assemble_segments(segments, output_path)
 
         job["status"] = "done"
         job["stage"] = "done"
@@ -152,32 +140,8 @@ def _run_transcription(
         job["stage"] = "error"
         job["error"] = str(exc)
     finally:
-        # Очистка временных файлов после завершения (успешного или нет)
-        if config is not None and not config.keep_wav:
-            wav_path = config.work_dir / "input.wav"
-            try:
-                wav_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-
-        if config is not None:
-            chunks_dir = config.work_dir / "chunks"
-            try:
-                shutil.rmtree(chunks_dir, ignore_errors=True)
-            except OSError:
-                pass
-
-            # Удаляем work_dir после очистки содержимого
-            try:
-                shutil.rmtree(config.work_dir, ignore_errors=True)
-            except OSError:
-                pass
-
-        # Всегда удаляем input_path после завершения транскрипции
-        try:
-            input_path.unlink(missing_ok=True)
-        except OSError:
-            pass
+        # Cleanup handled by pipeline.run_transcription().
+        pass
 
 
 @app.get("/", response_class=HTMLResponse)
