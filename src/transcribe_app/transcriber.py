@@ -4,7 +4,7 @@ import logging
 from dataclasses import dataclass
 from importlib import metadata
 from pathlib import Path
-from typing import Callable, Iterable, List, Optional
+from typing import Callable, Iterable, Iterator, List, Optional, Sized, TypeVar
 
 import soundfile as sf
 import torch
@@ -17,6 +17,12 @@ from transformers.utils import cached_file
 logger = logging.getLogger(__name__)
 
 from .chunker import ChunkInfo
+
+_T = TypeVar("_T")
+
+
+def _get_len_if_sized(value: Iterable[_T]) -> Optional[int]:
+    return len(value) if isinstance(value, Sized) else None
 
 
 @dataclass
@@ -178,7 +184,7 @@ class GigaAMTranscriber:
             sample_rate = 16000
         return audio_tensor, sample_rate
 
-    def _split_wav(self, path: Path, chunk_seconds: float) -> Iterable[tuple[Path, float, float]]:
+    def _split_wav(self, path: Path, chunk_seconds: float) -> Iterator[tuple[Path, float, float]]:
         info = sf.info(str(path))
         samplerate = info.samplerate
         total_frames = info.frames
@@ -206,40 +212,6 @@ class GigaAMTranscriber:
                 yield sub_path, start_sec, end_sec
                 idx += 1
 
-    def _generate_text(self, audio: torch.Tensor, sample_rate: int) -> str:
-        assert self._model is not None
-        assert self._torch_device is not None
-
-        if self._processor is None or self._tokenizer is None:
-            raise RuntimeError(
-                "Недоступен processor/tokenizer для fallback-генерации. "
-                "Обновите transformers и установите зависимости модели.",
-            )
-
-        inputs = self._processor(
-            audio,
-            sampling_rate=sample_rate,
-            return_tensors="pt",
-        )
-        input_features = inputs.get("input_features")
-        attention_mask = inputs.get("attention_mask")
-        if input_features is None:
-            raise RuntimeError(
-                "Processor не вернул input_features для генерации. "
-                "Проверьте совместимость версии transformers.",
-            )
-
-        input_features = input_features.to(self._torch_device)
-        generate_kwargs = {"input_features": input_features}
-        if attention_mask is not None:
-            generate_kwargs["attention_mask"] = attention_mask.to(self._torch_device)
-
-        with torch.inference_mode():
-            generated_ids = self._model.generate(**generate_kwargs)
-
-        decoded = self._tokenizer.batch_decode(generated_ids, skip_special_tokens=True)
-        return decoded[0].strip() if decoded else ""
-
     def _infer(self, path: Path, audio: torch.Tensor, sample_rate: int) -> object:
         assert self._model is not None
 
@@ -254,7 +226,6 @@ class GigaAMTranscriber:
                 try:
                     return True, attempt(), None
                 except TypeError as exc:
-                    # Most common failure mode: wrong signature.
                     logger.debug("Model %s attempt failed (%s): %s", method_name, label, exc)
                     last_exc = exc
                 except Exception as exc:
@@ -441,12 +412,12 @@ class GigaAMTranscriber:
         self._load_model()
         segments: List[Segment] = []
 
-        # Preserve existing progress_cb contract (processed/total).
-        chunk_list = list(chunks)
-        total = len(chunk_list)
+        total_opt = _get_len_if_sized(chunks)
+        total = total_opt or 0
         processed = 0
 
-        for chunk in chunk_list:
+        # Stream over chunks (avoid list(...) materialization).
+        for chunk in chunks:
             audio, sample_rate = self._load_audio(chunk.path)
             output = self._infer(chunk.path, audio, sample_rate)
             segments.extend(self._normalize_output(output, chunk))
