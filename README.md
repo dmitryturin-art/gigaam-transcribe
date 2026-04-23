@@ -1,6 +1,12 @@
 # GigaAM Transcribe (CLI)
 
-Локальный CLI для транскрибации длинных M4A-аудио с помощью модели **GigaAM‑v3** на macOS. В Web также поддерживается MP3 — конвертация в WAV выполняется через **ffmpeg**. Конвертация в WAV, чанкинг 10–20 минут, сборка текста с таймкодами. Диаризация не используется.
+Локальный CLI для транскрибации длинных M4A-аудио с помощью модели **GigaAM‑v3** на macOS. В Web также поддерживается MP3 — конвертация в WAV выполняется через **ffmpeg**.
+
+**Особенности:**
+- ASR через transformers (GigaAM-v3)
+- Конвертация в WAV, чанкинг 10–20 минут
+- Сборка текста с таймкодами
+- CLI и Web интерфейсы
 
 ## Быстрый старт
 
@@ -56,19 +62,18 @@ python3 -m uvicorn src.transcribe_app.webapp:app --host 0.0.0.0 --port 8000 --en
 
 ## CLI параметры
 
-Примечание: для модели **GigaAM‑v3** используется загрузка через `AutoModel` с `trust_remote_code=True`. Для обработки аудио сначала пытаемся загрузить `GigaAMProcessor` из `transformers_modules` (remote code), затем `AutoProcessor`. Если процессор доступен — используем его и связанный `tokenizer` (или подгружаем `AutoTokenizer`), иначе используем `AutoFeatureExtractor` + `AutoTokenizer` как fallback. При наличии `model.transcribe` он вызывается первым, а `generate` используется как запасной путь через `input_features`.
+### Основные параметры
 
-Основные параметры:
-
-- `--input` — путь к M4A.
+- `--input` — путь к M4A/MP3.
 - `--output` — путь к итоговому `result.txt`.
 - `--chunk-min` — длительность чанка в минутах (по умолчанию 15).
 - `--model-id` — Hugging Face model id (по умолчанию `ai-sage/GigaAM-v3`).
-- `--device` — `mps`, `cpu` или `auto` (значение `auto` выберет MPS при наличии, иначе CPU). В Web‑форме по умолчанию стоит `auto`.
+- `--device` — `mps`, `cpu` или `auto` (значение `auto` выберет MPS при наличии, иначе CPU).
 - `--keep-wav` — сохранять конвертированный WAV.
 - `--work-dir` — рабочая директория для промежуточных файлов.
 
-Пример:
+
+Пример без диаризации:
 
 ```bash
 python -m transcribe_app.cli \
@@ -92,17 +97,28 @@ python -m transcribe_app.cli \
 
 ```
 src/transcribe_app/
-  cli.py
-  config.py
-  converter.py
-  chunker.py
-  transcriber.py
-  assembler.py
-  utils.py
+  cli.py                 # CLI интерфейс
+  webapp.py              # Web интерфейс (FastAPI)
+  config.py              # Конфигурация приложения
+  converter.py           # Конвертация M4A/MP3 → WAV
+  chunker.py             # Разбиение WAV на чанки
+  transcriber.py         # Транскрибация (GigaAMTranscriber)
+  assembler.py           # Сборка сегментов в итоговый текст
+  utils.py               # Утилиты (форматирование таймкодов)
+```
+
+## Формат результата
+
+Формат результата:
+```
+[00:00:00.000 - 00:00:05.120] Текст расшифровки...
+[00:00:05.200 - 00:00:10.340] Продолжение текста...
 ```
 
 ## Примечания
 
-- Формат результата:
-  `[HH:MM:SS.mmm - HH:MM:SS.mmm] Текст...`
-- Диаризация и эмоции — будущие расширения.
+- Для модели требуется доступ к Hugging Face (могут быть нужны токены доступа, если модель закрытая).
+
+## Известные ограничения
+
+- Качество зависит от чистоты аудио и наличия шумов

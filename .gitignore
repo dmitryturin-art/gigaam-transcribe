@@ -7,5 +7,11 @@ __pycache__/
 # Environment
 .env
 
+# macOS
+.DS_Store
+
+# Kilo workspace
+.kilo/
+
 # Outputs
 outputs/

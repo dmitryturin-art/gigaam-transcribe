@@ -1,22 +1,21 @@
 from __future__ import annotations
 
+import logging
 import re
 import shutil
 import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from fastapi import BackgroundTasks, FastAPI, File, Form, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from .assembler import assemble_segments
-from .chunker import chunk_wav
 from .config import AppConfig
-from .converter import convert_m4a_to_wav
-from .transcriber import GigaAMTranscriber
 from .utils import ensure_dir
+
+logger = logging.getLogger(__name__)
 
 BASE_DIR = Path(__file__).resolve().parents[2]
 OUTPUTS_DIR = BASE_DIR / "outputs"
@@ -45,6 +44,49 @@ def _update_progress(job_id: str, processed: int, total: int) -> None:
     job["total"] = total
 
 
+def _set_stage(job_id: str, stage: str, progress: Optional[int] = None) -> None:
+    job = jobs.get(job_id)
+    if not job:
+        return
+    job["stage"] = stage
+    if progress is not None:
+        job["progress"] = min(100, max(0, progress))
+
+
+def _init_timing(job: Dict[str, Any]) -> None:
+    job["started_at"] = datetime.utcnow().isoformat()
+    job["stage_started_at"] = datetime.utcnow().timestamp()
+    job["eta_seconds"] = None
+
+
+def _update_eta(job_id: str) -> None:
+    job = jobs.get(job_id)
+    if not job:
+        return
+    if job.get("stage") != "asr":
+        job["eta_seconds"] = None
+        return
+    total = job.get("total")
+    processed = job.get("processed")
+    if not total or not processed:
+        job["eta_seconds"] = None
+        return
+    stage_started_at = job.get("stage_started_at")
+    if not stage_started_at:
+        job["eta_seconds"] = None
+        return
+    elapsed = datetime.utcnow().timestamp() - stage_started_at
+    if elapsed <= 0:
+        job["eta_seconds"] = None
+        return
+    rate = processed / elapsed
+    if rate <= 0:
+        job["eta_seconds"] = None
+        return
+    remaining = max(total - processed, 0)
+    job["eta_seconds"] = int(round(remaining / rate))
+
+
 def _run_transcription(
     job_id: str,
     input_path: Path,
@@ -56,6 +98,9 @@ def _run_transcription(
 ) -> None:
     job = jobs[job_id]
     job["status"] = "running"
+    _init_timing(job)
+    _set_stage(job_id, "prepare", progress=0)
+    config = None
     try:
         config = AppConfig(
             model_id=model_id,
@@ -65,43 +110,38 @@ def _run_transcription(
             work_dir=WORK_DIR / job_id,
         )
         ensure_dir(config.work_dir)
+        from .pipeline import run_transcription
 
-        wav_path = config.work_dir / "input.wav"
-        convert_m4a_to_wav(input_path, wav_path, config)
+        def stage_cb(stage: str, progress: Optional[int] = None) -> None:
+            _set_stage(job_id, stage, progress=progress)
+            if stage == "asr":
+                job["stage_started_at"] = datetime.utcnow().timestamp()
 
-        chunks_dir = config.work_dir / "chunks"
-        chunks = list(chunk_wav(wav_path, chunks_dir, config.chunk_minutes))
-
-        transcriber = GigaAMTranscriber(model_id=config.model_id, device=config.device)
-        segments = transcriber.transcribe_chunks(
-            chunks,
-            progress_cb=lambda processed, total: _update_progress(job_id, processed, total),
+        run_transcription(
+            input_path=input_path,
+            output_path=output_path,
+            config=config,
+            progress_cb=lambda processed, total: (
+                _update_progress(job_id, processed, total),
+                _update_eta(job_id),
+            ),
+            stage_cb=stage_cb,
+            remove_input=True,
         )
 
-        assemble_segments(segments, output_path)
-
-        if not config.keep_wav:
-            try:
-                wav_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-
-        try:
-            input_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-
-        try:
-            shutil.rmtree(chunks_dir, ignore_errors=True)
-        except OSError:
-            pass
 
         job["status"] = "done"
+        job["stage"] = "done"
+        job["eta_seconds"] = 0
         job["progress"] = 100
         job["result_url"] = f"/outputs/results/{output_path.name}"
     except Exception as exc:  # pragma: no cover - runtime handling
         job["status"] = "error"
+        job["stage"] = "error"
         job["error"] = str(exc)
+    finally:
+        # Cleanup handled by pipeline.run_transcription().
+        pass
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -318,13 +358,17 @@ def index() -> HTMLResponse:
                 return;
               }
 
-              const progress = Number.isFinite(statusData.progress) ? statusData.progress : 0;
-              const processed = statusData.processed ?? 0;
-              const total = statusData.total ?? '...';
-              progressBar.style.width = `${progress}%`;
-              statusBox.textContent = `Статус: ${statusData.status}. Прогресс: ${progress}% (${processed}/${total})`;
-              setTimeout(poll, 2000);
-            };
+            const progress = Number.isFinite(statusData.progress) ? statusData.progress : 0;
+            const processed = statusData.processed ?? 0;
+            const total = statusData.total ?? '...';
+            const stage = statusData.stage || statusData.status;
+            const eta = Number.isFinite(statusData.eta_seconds) && statusData.eta_seconds !== null
+              ? `, ETA ${statusData.eta_seconds} сек`
+              : '';
+            progressBar.style.width = `${progress}%`;
+            statusBox.textContent = `Этап: ${stage}. Прогресс: ${progress}% (${processed}/${total})${eta}`;
+            setTimeout(poll, 2000);
+};
 
             setTimeout(poll, 1000);
           });
@@ -343,6 +387,9 @@ async def upload(
     model_id: str = Form("ai-sage/GigaAM-v3"),
     device: str = Form("auto"),
 ) -> JSONResponse:
+    """
+    Загрузка файла и запуск транскрипции.
+    """
     job_id = uuid.uuid4().hex
     filename = file.filename or "input.m4a"
     suffix = Path(filename).suffix or ".m4a"
@@ -355,11 +402,15 @@ async def upload(
 
     jobs[job_id] = {
         "status": "queued",
+        "stage": "queued",
         "result_url": None,
         "error": None,
         "progress": 0,
         "processed": 0,
         "total": None,
+        "eta_seconds": None,
+        "started_at": None,
+        "stage_started_at": None,
     }
 
     with input_path.open("wb") as f:

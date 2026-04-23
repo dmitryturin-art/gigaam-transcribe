@@ -1,15 +1,16 @@
 from __future__ import annotations
 
+import logging
 from pathlib import Path
+from typing import Optional
 
 import typer
 
-from .assembler import assemble_segments
-from .chunker import chunk_wav
 from .config import AppConfig
-from .converter import convert_m4a_to_wav
-from .transcriber import GigaAMTranscriber
+from .pipeline import run_transcription
 from .utils import ensure_dir
+
+logger = logging.getLogger(__name__)
 
 app = typer.Typer(add_completion=False)
 
@@ -22,9 +23,13 @@ def transcribe(
     model_id: str = typer.Option("ai-sage/GigaAM-v3", "--model-id"),
     device: str = typer.Option("auto", "--device"),
     keep_wav: bool = typer.Option(False, "--keep-wav"),
-    work_dir: Path | None = typer.Option(None, "--work-dir"),
+    work_dir: Optional[Path] = typer.Option(None, "--work-dir"),
 ) -> None:
-    """Транскрибация M4A в текст с таймкодами."""
+    """
+    Транскрибация M4A в текст с таймкодами.
+
+    Использует ASR через transformers (GigaAM-v3 через Hugging Face).
+    """
 
     config = AppConfig(
         model_id=model_id,
@@ -38,23 +43,14 @@ def transcribe(
         config.work_dir = output.parent / "_work"
 
     ensure_dir(config.work_dir)
-
-    wav_path = config.work_dir / "input.wav"
-    convert_m4a_to_wav(input, wav_path, config)
-
-    chunks_dir = config.work_dir / "chunks"
-    chunks = list(chunk_wav(wav_path, chunks_dir, config.chunk_minutes))
-
-    transcriber = GigaAMTranscriber(model_id=config.model_id, device=config.device)
-    segments = transcriber.transcribe_chunks(chunks)
-
-    assemble_segments(segments, output)
-
-    if not config.keep_wav:
-        try:
-            wav_path.unlink(missing_ok=True)
-        except OSError:
-            pass
+    run_transcription(
+        input_path=input,
+        output_path=output,
+        config=config,
+        progress_cb=None,
+        stage_cb=None,
+        remove_input=False,
+    )
 
 
 if __name__ == "__main__":
