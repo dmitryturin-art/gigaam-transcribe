@@ -1,12 +1,18 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 import shutil
 import uuid
+from dataclasses import fields
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Optional
+
+os.environ["TRANSFORMERS_OFFLINE"] = "1"
+os.environ["HF_HUB_OFFLINE"] = "1"
+
 
 from fastapi import BackgroundTasks, FastAPI, File, Form, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse
@@ -16,6 +22,10 @@ from .config import AppConfig
 from .utils import ensure_dir
 
 logger = logging.getLogger(__name__)
+
+_default_model_id: str = next(
+    f.default for f in fields(AppConfig) if f.name == "model_id"
+)
 
 BASE_DIR = Path(__file__).resolve().parents[2]
 OUTPUTS_DIR = BASE_DIR / "outputs"
@@ -298,7 +308,7 @@ def index() -> HTMLResponse:
                 </label>
                 <label>
                   Model ID
-                  <input type="text" name="model_id" value="ai-sage/GigaAM-v3" />
+                  <input type="text" name="model_id" value="{_default_model_id}" />
                 </label>
                 <label>
                   Device
@@ -376,6 +386,7 @@ def index() -> HTMLResponse:
       </body>
     </html>
     """
+    html = html.replace("{_default_model_id}", _default_model_id)
     return HTMLResponse(content=html)
 
 
@@ -384,7 +395,7 @@ async def upload(
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
     chunk_min: int = Form(15),
-    model_id: str = Form("ai-sage/GigaAM-v3"),
+    model_id: str = Form(_default_model_id),
     device: str = Form("auto"),
 ) -> JSONResponse:
     """

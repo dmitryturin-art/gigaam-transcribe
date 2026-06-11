@@ -16,6 +16,13 @@ from transformers.utils import cached_file
 
 logger = logging.getLogger(__name__)
 
+try:
+    import pyannote.audio  # noqa: F401
+
+    _HAS_PYANNOTE = True
+except ImportError:
+    _HAS_PYANNOTE = False
+
 from .chunker import ChunkInfo
 
 _T = TypeVar("_T")
@@ -235,7 +242,7 @@ class GigaAMTranscriber:
 
         last_exc: Optional[BaseException] = None
 
-        if hasattr(self._model, "transcribe_longform"):
+        if _HAS_PYANNOTE and hasattr(self._model, "transcribe_longform"):
             success, output, last_exc = _try_attempts(
                 (
                     ("path", lambda: self._model.transcribe_longform(str(path))),
